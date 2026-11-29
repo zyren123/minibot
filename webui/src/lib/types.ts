@@ -470,3 +470,39 @@ export type PlatformConnection = {
   created_at: string;
   updated_at: string;
 };
+
+export type DurableRunStatus =
+  | "created" | "running" | "waiting" | "waiting_child" | "completed"
+  | "failed" | "interrupted" | "recovery_required" | "abandoned";
+
+export type DurableRunSummary = {
+  run_id: string;
+  segment: number;
+  status: DurableRunStatus;
+  updated_at: string;
+  wait_reason: "approval" | "user_question" | "child" | null;
+  can_resume: boolean;
+  resume_on_attach: boolean;
+  base_commit: string | null;
+};
+
+export type DurableRunDetail = DurableRunSummary & {
+  last_completed_step_id: string | null;
+  interruptions: { segment: number; status: "interrupted" | "recovery_required"; recorded_at: string }[];
+  steps: {
+    id: string;
+    name: string;
+    ordinal: number;
+    status: "planned" | "waiting" | "waiting_child" | "executing" | "completed" | "recovery_required";
+    completed_at: string | null;
+    error: string | null;
+    command: string | null;
+    target: string | null;
+    outcome: { output: string; exit_code: number | null; status: string; artifact_id: string | null } | null;
+  }[];
+  git: {
+    base_commit: string;
+    snapshot: "saved" | "working_copy" | "unavailable";
+    files: { path: string; status: string; diff: string }[];
+  } | null;
+};

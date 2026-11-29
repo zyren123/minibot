@@ -10,6 +10,7 @@ import remarkGfm from "remark-gfm";
 import type {
   AvailableModel,
   BotConfig,
+  DurableRunSummary,
   Message,
   PendingQuestion,
   ReasoningEffort,
@@ -23,6 +24,7 @@ import {
   deleteSessionMessage,
   getBotConfig,
   getPendingQuestion,
+  listDurableRuns,
   listAvailableModels,
   listSessions,
   loadSession,
@@ -30,11 +32,13 @@ import {
   submitToolApproval,
   streamRegenerateSessionMessage,
   streamChat,
+  streamDurableRunResume,
   updateBotConfig,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { IconButton } from "../components/IconButton";
 import ChatTraceView from "./ChatTraceView";
+import { CodingChanges, VerifyToolEffect } from "./CodingRunView";
 import { GenerationIndicator } from "./GenerationIndicator";
 import { ToolApprovalCard } from "./ToolApprovalCard";
 import { countHiddenTurnsBeforeIndex } from "./chatHistoryWindow";
@@ -55,7 +59,7 @@ const STARTER_PROMPTS = [
   { key: "plan", icon: ListChecks },
 ] as const;
 
-type InspectorPane = "activity" | "context" | "plan" | "trace";
+type InspectorPane = "activity" | "context" | "plan" | "trace" | "changes";
 type DeletionTarget =
   | { kind: "session"; sessionId: string }
   | { kind: "turn"; sessionId: string; messageId: string };
@@ -188,11 +192,21 @@ export default function ChatView(props: { botId: string; botName?: string }) {
   const { language, t } = useI18n();
 
   const [chat] = useState(() => new ChatSessionState(botId));
+  const [runLink] = useState(() => {
+    const query = new URLSearchParams(window.location.search);
+    return { sessionId: query.get("session"), runId: query.get("run") };
+  });
+  const followedRunLink = useRef(false);
+  const [runList, setRunList] = useState<{ selection: ChatSelection; runs: DurableRunSummary[] } | null>(null);
+  const [runRefresh, setRunRefresh] = useState(0);
   const {
     selection, sessions, messages, visibleHistoryStartIndex, contextBySession, activeRun, status,
     pendingQuestion, todoSnapshot, toolApprovals: visibleToolApprovals, toolApprovalNotice,
   } = useSyncExternalStore(chat.subscribe, chat.getSnapshot);
   const { sessionId } = selection;
+  const sessionRuns = runList?.selection === selection ? runList.runs : [];
+  const codingRuns = sessionRuns.filter((run) => run.base_commit !== null);
+  const verificationRun = sessionRuns.find((run) => run.status === "recovery_required");
   const messageActionId = activeRun?.token.kind === "regenerate" ? activeRun.token.messageId : null;
 
   const [prompt, setPrompt] = useState("");
@@ -397,6 +411,7 @@ export default function ChatView(props: { botId: string; botName?: string }) {
     if (chat.activateCreatedSession(creation, created.session_id)) {
       resetMessagePresentation();
       setMobileSessionsOpen(false);
+      setInspectorPane("activity");
     }
     await refreshSessions(bot).catch((err) => {
       if (chat.ownsBot(bot)) chat.reportStatus(errorMessage(err));
@@ -419,6 +434,15 @@ export default function ChatView(props: { botId: string; botName?: string }) {
       if (chat.ownsBot(bot)) chat.reportStatus(errorMessage(err));
     });
   }, [botId, chat, refreshBotState, refreshSessions, resetMessagePresentation]);
+
+  useEffect(() => {
+    const linkedSession = runLink.sessionId;
+    if (!followedRunLink.current && linkedSession && sessions.some((item) => item.session_id === linkedSession)) {
+      followedRunLink.current = true;
+      chat.chooseSession(linkedSession);
+      if (runLink.runId) setInspectorPane("changes");
+    }
+  }, [chat, runLink, sessions]);
 
   useEffect(() => {
     loadSaved(selection).catch((err) => {
@@ -622,6 +646,55 @@ export default function ChatView(props: { botId: string; botName?: string }) {
       chat.finishRun(run);
     }
   }
+
+  async function onResumeDurableRun(runId: string) {
+    const run = chat.beginResume(selection.bot);
+    if (!run) return;
+    try {
+      await consumeChatStream(streamDurableRunResume(run.bot.id, run.sessionId, runId), run.sessionId, run);
+      await refreshAfterRun(run, selection);
+    } catch {
+      if (chat.ownsRun(run)) await loadSaved(selection, run).catch(() => null);
+      await refreshAfterFailedRun(run);
+    } finally {
+      chat.finishRun(run);
+    }
+  }
+
+  const resume = useRef(onResumeDurableRun);
+  resume.current = onResumeDurableRun;
+
+  useEffect(() => {
+    if (!sessionId || streaming) return;
+    const id = sessionId;
+    let active = true;
+    let pending = false;
+    async function attach() {
+      if (pending || document.visibilityState === "hidden") return;
+      pending = true;
+      try {
+        const runs = await listDurableRuns(selection.bot.id, id);
+        if (!active || !chat.ownsSelection(selection)) return;
+        setRunList({ selection, runs });
+        const interrupted = runs.find((run) => run.resume_on_attach);
+        if (interrupted) await resume.current(interrupted.run_id);
+      } catch {
+        // The next poll can reattach after the local server restarts.
+      } finally {
+        pending = false;
+      }
+    }
+    void attach();
+    const timer = window.setInterval(attach, 4000);
+    window.addEventListener("online", attach);
+    document.addEventListener("visibilitychange", attach);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener("online", attach);
+      document.removeEventListener("visibilitychange", attach);
+    };
+  }, [chat, selection, sessionId, streaming, runRefresh]);
 
   async function onSubmitPendingAnswer(option?: { label: string; value: string }) {
     const answerText = option ? option.label : pendingAnswerDraft.trim();
@@ -869,7 +942,7 @@ export default function ChatView(props: { botId: string; botName?: string }) {
   const sessionTitle = currentSession?.preview?.trim() || messages.find((message) => message.role === "user")?.content.trim()
     || t("chat.empty.title");
   const modelName = selectedModel?.label ?? botConfig?.model;
-  const composerDisabled = chatBusy || chatBlocked || awaitingUserAnswer;
+  const composerDisabled = chatBusy || chatBlocked || awaitingUserAnswer || Boolean(verificationRun);
 
   const modelControl = (
     <details className="chat-settings">
@@ -952,6 +1025,7 @@ export default function ChatView(props: { botId: string; botName?: string }) {
   }
 
   const inspectorItems: InspectorPane[] = todoVisible ? ["activity", "context", "plan", "trace"] : ["activity", "context", "trace"];
+  if (codingRuns.length) inspectorItems.push("changes");
   const inspectorContent = (
     <>
       <nav className="chat-inspector-tabs" aria-label={t("chat.inspector.label")}>
@@ -1031,6 +1105,17 @@ export default function ChatView(props: { botId: string; botName?: string }) {
               </div>
             </div>
           </div>
+        ) : activeInspectorPane === "changes" ? (
+          sessionId && codingRuns.length ? (
+            <CodingChanges
+              key={JSON.stringify([selection.bot.id, sessionId])}
+              botId={selection.bot.id}
+              sessionId={sessionId}
+              runs={codingRuns}
+              initialRunId={runLink.sessionId === sessionId ? runLink.runId : null}
+              copyCommit={copyText}
+            />
+          ) : <p className="chat-inspector-empty">{t("chat.runs.noChanges")}</p>
         ) : activeInspectorPane === "trace" ? (
           sessionId ? (
             <ChatTraceView
@@ -1370,6 +1455,18 @@ export default function ChatView(props: { botId: string; botName?: string }) {
         </div>
 
         <div className="chat-composer-dock">
+          {verificationRun && sessionId && !streaming ? (
+            <VerifyToolEffect
+              key={verificationRun.run_id}
+              botId={selection.bot.id}
+              sessionId={sessionId}
+              run={verificationRun}
+              onRecorded={() => {
+                setRunList(null);
+                setRunRefresh((current) => current + 1);
+              }}
+            />
+          ) : null}
           {pendingQuestion && showPendingQuestionFallback ? (
             <div className="chat-column mb-3">{renderPendingQuestionCard(pendingQuestion)}</div>
           ) : null}
@@ -1383,46 +1480,48 @@ export default function ChatView(props: { botId: string; botName?: string }) {
             </p>
           ) : null}
 
-          <div className="chat-column chat-composer">
-            <textarea
-              ref={composerRef}
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              aria-label={t("chat.input.ready")}
-              aria-describedby={composerHintId}
-              placeholder={chatBlocked ? t("chat.input.blocked") : awaitingUserAnswer ? t("chat.input.answerPending") : t("chat.input.ready")}
-              rows={1}
-              disabled={composerDisabled}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                  e.preventDefault();
-                  void onSend();
-                }
-              }}
-            />
-            <div className="chat-composer-actions">
-              {modelControl}
-              {activeContextSnapshot ? (
-                <span className="chat-composer-usage">
-                  {t("chat.message.tokens", { count: new Intl.NumberFormat(sessionLocale).format(activeContextSnapshot.totalTokens) })}
-                </span>
-              ) : null}
-              {streaming ? (
-                <button type="button" className="chat-button chat-button-stop" onClick={() => void onStop()}>
-                  {t("chat.model.stop")}
-                  <ChatGlyph name="stop" />
-                </button>
-              ) : (
-                <IconButton
-                  className="chat-button chat-button-primary chat-composer-send"
-                  icon={ArrowUp}
-                  label={t("chat.input.send")}
-                  onClick={() => void onSend()}
-                  disabled={composerDisabled || !prompt.trim()}
-                />
-              )}
+          {verificationRun && !streaming ? null : (
+            <div className="chat-column chat-composer">
+              <textarea
+                ref={composerRef}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                aria-label={t("chat.input.ready")}
+                aria-describedby={composerHintId}
+                placeholder={chatBlocked ? t("chat.input.blocked") : awaitingUserAnswer ? t("chat.input.answerPending") : t("chat.input.ready")}
+                rows={1}
+                disabled={composerDisabled}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                    e.preventDefault();
+                    void onSend();
+                  }
+                }}
+              />
+              <div className="chat-composer-actions">
+                {modelControl}
+                {activeContextSnapshot ? (
+                  <span className="chat-composer-usage">
+                    {t("chat.message.tokens", { count: new Intl.NumberFormat(sessionLocale).format(activeContextSnapshot.totalTokens) })}
+                  </span>
+                ) : null}
+                {streaming ? (
+                  <button type="button" className="chat-button chat-button-stop" onClick={() => void onStop()}>
+                    {t("chat.model.stop")}
+                    <ChatGlyph name="stop" />
+                  </button>
+                ) : (
+                  <IconButton
+                    className="chat-button chat-button-primary chat-composer-send"
+                    icon={ArrowUp}
+                    label={t("chat.input.send")}
+                    onClick={() => void onSend()}
+                    disabled={composerDisabled || !prompt.trim()}
+                  />
+                )}
+              </div>
             </div>
-          </div>
+          )}
           <p className="sr-only" id={composerHintId}>{t("chat.input.hint")}</p>
         </div>
       </section>

@@ -22,6 +22,8 @@ from .core.client import LLMClient
 from .core.model_attempt import model_attempt
 from .core.model_context import ContextWindowExceeded, estimate_payload_tokens, estimate_text_tokens
 from .core.model_reply import ModelCharge, ModelReply, ReplyFallback, StreamedModelReply, decode_reply
+from .core.coding_workspace import CodingWorkspace
+from .core.repository_rules import RepositoryRules
 from .core.run_store import DurableRunError, DurableRunPaused, RunJournal, RunStore, StepState
 from .core.workspace import WorkspaceIdentity
 from .core.runtime_budget import RuntimeBudget, RuntimeBudgetExceeded, current_budget
@@ -151,6 +153,8 @@ class Agent:
         validate_workspace_runtime(self.config)
         self.workdir = self.config.workdir
         self.restricted_workspace = self.config.workspace.restricted
+        self.repository_rules = None if self.restricted_workspace else RepositoryRules(self.workdir)
+        self.coding_workspace = CodingWorkspace(self.workdir) if self.config.coding_workflow else None
         if sandbox_backend is not None and not self.restricted_workspace:
             raise ValueError("A sandbox backend requires a restricted workspace")
         self.file_checkpoints = (
@@ -1195,7 +1199,7 @@ You are now live. Await instructions and begin the loop.""",
                 raise DurableRunError("Durable execution is disabled.")
             return await self._run_segment(
                 messages, interrupt_queue=interrupt_queue, reasoning_effort=reasoning_effort,
-                run_id=run_id, parent_run_id=parent_run_id,
+                run_id=run_id, parent_run_id=parent_run_id, publish_messages=publish_messages,
             )
         durable_id = resume_run_id or run_id or uuid.uuid4().hex
         with self.run_store.claim(self.session_id, durable_id, new=resume_run_id is None) as journal:
@@ -1221,7 +1225,7 @@ You are now live. Await instructions and begin the loop.""",
     ) -> list[dict]:
         if not resume:
             seed = seed_messages() if seed_messages is not None else messages
-            journal.create(seed, parent_run_id, reasoning_effort)
+            journal.create(seed, parent_run_id, reasoning_effort, coding_workspace=self.coding_workspace)
             messages[:] = seed
             if publish_messages is not None:
                 publish_messages(messages)
@@ -1240,7 +1244,7 @@ You are now live. Await instructions and begin the loop.""",
             if checkpoint.finished:
                 if publish_messages is not None:
                     publish_messages(messages)
-                journal.end_segment("completed")
+                journal.end_segment("completed", coding_workspace=CodingWorkspace(self.workdir))
                 return messages
             if durable_answer is not None:
                 interaction = journal.question_step(durable_answer.get("question_id"))
@@ -1264,14 +1268,14 @@ You are now live. Await instructions and begin the loop.""",
                 journal=journal, durable_answer=durable_answer, shared_budget=shared_budget,
                 publish_messages=publish_messages,
             )
-        except (DurableRunPaused, RuntimeBudgetExceeded, asyncio.CancelledError, KeyboardInterrupt):
-            journal.end_segment("interrupted")
+        except (DurableRunPaused, RuntimeBudgetExceeded, asyncio.CancelledError, KeyboardInterrupt) as exc:
+            journal.end_segment("interrupted", hold_resume=not isinstance(exc, asyncio.CancelledError))
             if publish_messages is not None:
                 publish_messages(messages)
             raise
         except UserInterruptedError:
             status = "waiting" if journal.state().wait_reason == "user_question" else "interrupted"
-            journal.end_segment(status)
+            journal.end_segment(status, hold_resume=status == "interrupted")
             if publish_messages is not None:
                 publish_messages(messages)
             raise
@@ -1279,13 +1283,13 @@ You are now live. Await instructions and begin the loop.""",
             if journal.checkpoint().finished:
                 journal.end_segment("interrupted")
             else:
-                journal.end_segment("failed", error=type(exc).__name__)
+                journal.end_segment("failed", error=type(exc).__name__, coding_workspace=CodingWorkspace(self.workdir))
             if publish_messages is not None:
                 publish_messages(messages)
             raise
         if publish_messages is not None:
             publish_messages(messages)
-        journal.end_segment("completed")
+        journal.end_segment("completed", coding_workspace=CodingWorkspace(self.workdir))
         return messages
 
     async def _run_segment(
@@ -1356,12 +1360,9 @@ You are now live. Await instructions and begin the loop.""",
                     observe=trace.observe_artifact if trace is not None else None,
                     catalog=catalog,
                 ))
-            durable_options = {
-                "journal": journal, "durable_answer": durable_answer, "publish_messages": publish_messages,
-            } if journal is not None else {}
             result = await self._run_loop(
                 messages, budget=budget, interrupt_queue=interrupt_queue, reasoning_effort=reasoning_effort,
-                **durable_options,
+                journal=journal, durable_answer=durable_answer, publish_messages=publish_messages,
             )
             status = "completed"
             return result
@@ -1441,6 +1442,9 @@ You are now live. Await instructions and begin the loop.""",
                 journal.check_pause()
             tools = self.tool_registry.get_definitions()
             system = self.system_prompt + (artifact_run.context() if artifact_run is not None else "")
+            scopes = self.repository_rules.active_scopes(messages) if self.repository_rules else []
+            if self.repository_rules:
+                system += self.repository_rules.prompt(scopes)
             if memory_note_tokens:
                 estimated_input = estimate_payload_tokens((system, messages, tools))
                 available_tokens = self.config.llm.max_context_tokens - self.config.llm.max_tokens - estimated_input
@@ -1558,7 +1562,9 @@ You are now live. Await instructions and begin the loop.""",
                                 budget, messages, compaction_system, None,
                                 interrupt_queue=interrupt_queue, trim_history=False, fallback="missing_choice",
                             )
-                        summary = compaction_reply.content or "Failed to summarize context."
+                        summary = compaction_reply.content.strip()
+                        if not summary or compaction_reply.finish_reason != "stop" or compaction_reply.tool_calls:
+                            raise ValueError("The model did not return a complete compaction summary.")
 
                         # Replace history with compaction message, keeping only the final assistant/tool calls logic intact.
                         compaction_msg = {
@@ -1567,6 +1573,8 @@ You are now live. Await instructions and begin the loop.""",
                             "is_compaction": True,
                             "message_id": self._new_message_id(),
                         }
+                        if scopes:
+                            compaction_msg["repository_rule_paths"] = scopes
                         assistant_preview: dict[str, Any] = {
                             "role": "assistant",
                             "content": content,
@@ -1579,7 +1587,7 @@ You are now live. Await instructions and begin the loop.""",
                         compaction_msg["context_usage"] = dict(compaction_context_usage)
                         # We clear the existing message list safely and append the summary
                         if publish_messages is not None:
-                            publish_messages(messages)
+                            publish_messages(messages if journal is not None else [*messages, compaction_msg])
                         messages.clear()
                         messages.append(compaction_msg)
                         
@@ -1647,6 +1655,10 @@ You are now live. Await instructions and begin the loop.""",
                     }
                     for call in tool_call_summaries
                 ]
+            if is_tool_batch and self.repository_rules:
+                touched_scopes = self.repository_rules.scopes_for_batch(calls)
+                if touched_scopes is not None:
+                    assistant_msg["repository_rule_paths"] = touched_scopes
             steps = journal.plan_batch(messages, assistant_msg, calls) if journal and is_tool_batch else []
             if not is_tool_batch:
                 messages.append(assistant_msg)
@@ -1699,6 +1711,7 @@ You are now live. Await instructions and begin the loop.""",
         answered_calls: set[int] = set()
         answer_messages: list[dict[str, Any]] = []
         budget_stop: RuntimeBudgetExceeded | None = None
+        active_scopes = self.repository_rules.active_scopes(messages) if self.repository_rules else []
 
         def result_message(
             call_id: str, name: str, args: dict[str, Any], output: str, outcome: ToolOutcome,
@@ -1786,6 +1799,14 @@ You are now live. Await instructions and begin the loop.""",
                         f"raw={tc_args_raw!r}"
                     )[:50000]
                     outcome = ToolOutcome(output, "invalid_arguments")
+                elif (
+                    self.repository_rules and tc_name in {"write_file", "edit_file"}
+                    and set(self.repository_rules.sources(tc_name, tc_input)).difference(active_scopes)
+                ):
+                    outcome = ToolOutcome(
+                        "Directory instructions are now in scope. Review them before retrying this edit.",
+                        "refused",
+                    )
                 else:
                     tool_status_ctx = (
                         status(f"[bright_black]Running {tc_name}…[/]")

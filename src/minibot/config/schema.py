@@ -291,6 +291,7 @@ class Config:
     tool_permissions: ToolPermissionsConfig = field(default_factory=ToolPermissionsConfig)
     file_checkpoints: bool = False
     durable_execution: bool = False
+    coding_workflow: bool = False
     context_offloading: ContextOffloadingConfig = field(default_factory=ContextOffloadingConfig)
 
     workspace: WorkspaceConfig = field(default_factory=WorkspaceConfig)
@@ -306,6 +307,10 @@ class Config:
             raise ValueError("context_offloading must be a ContextOffloadingConfig")
         if type(self.durable_execution) is not bool:
             raise ValueError("durable_execution must be a boolean")
+        if type(self.coding_workflow) is not bool:
+            raise ValueError("coding_workflow must be a boolean")
+        if self.coding_workflow and (not self.durable_execution or self.workspace.restricted):
+            raise ValueError("Coding workflow requires durable execution in a trusted local workspace")
         if type(self.file_checkpoints) is not bool:
             raise ValueError("file_checkpoints must be a boolean")
         if not isinstance(self.tool_permissions, ToolPermissionsConfig):

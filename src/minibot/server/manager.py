@@ -18,7 +18,9 @@ from ..config import Config, load_config
 from ..config.schema import NovelMemoConnection, WorkspaceMemoryProvider
 from ..config.workspace import require_outside_workspace, validate_workspace_runtime
 from ..config.writer import update_default_config, update_mcp_server_config, upsert_env_value
-from ..core.run_store import DurableRunError, RunStore
+from ..core.coding_workspace import CodingWorkspace
+from ..core.run_store import DurableRunError, RunState, RunStore, StepState
+from ..core.tool_args import parse_tool_arguments
 from ..core.workspace import configured_workspace_identity
 from ..memory.manager import MemoryManager
 from ..memory.source import MemorySource, MemoryWorkspace, MemoryWorkspaceChanged, apply_bot_memory_settings
@@ -658,6 +660,92 @@ class AgentManager:
 
         bot = await self.get_bot(bot_id, session_id)
         return TurnSource(bot, resume.stream(bot, reasoning_effort=reasoning_effort))
+
+    def _session_run_store(self, bot_id: str, session_id: str) -> RunStore | None:
+        if not self.bot_exists(bot_id):
+            raise KeyError(bot_id)
+        sessions = self.sessions_for(bot_id)
+        if not sessions.exists(session_id):
+            raise KeyError(session_id)
+        home = self._bot_store.bot_home(bot_id)
+        require_outside_workspace(self._base_config, home / "runs", "Run journal")
+        if not (home / "runs" / "journal.sqlite3").is_file():
+            return None
+        return RunStore(home, configured_workspace_identity(self._base_config), sessions.sessions_dir)
+
+    def _run_summary(self, run: RunState, base_commit: str | None, held: bool) -> dict[str, Any]:
+        idle = self._base_config.durable_execution and run.owner_pid is None
+        return {
+            "run_id": run.run_id, "segment": run.segment, "status": run.status,
+            "updated_at": run.updated_at, "wait_reason": run.wait_reason,
+            "base_commit": base_commit,
+            "can_resume": idle and run.status in {"created", "interrupted", "waiting_child"},
+            "resume_on_attach": idle and not held and run.status in {"created", "interrupted"},
+        }
+
+    def session_runs(self, bot_id: str, session_id: str) -> list[dict[str, Any]]:
+        store = self._session_run_store(bot_id, session_id)
+        if store is None:
+            return []
+        runs = store.list_runs(session_id)
+        metadata = store.list_run_metadata(session_id)
+        return [self._run_summary(run, *metadata.get(run.run_id, (None, False))) for run in runs]
+
+    def session_run_detail(self, bot_id: str, session_id: str, run_id: str) -> dict[str, Any]:
+        store = self._session_run_store(bot_id, session_id)
+        if store is None:
+            raise KeyError(run_id)
+        run = next((run for run in store.list_runs(session_id) if run.run_id == run_id), None)
+        if run is None:
+            raise KeyError(run_id)
+        steps = store.list_steps(session_id, run_id)
+        last = next((step for step in reversed(steps) if step.status == "completed"), None)
+        return {
+            **self._run_summary(run, *store.list_run_metadata(session_id).get(run_id, (None, False))),
+            "last_completed_step_id": last.step_id if last is not None else None,
+            "interruptions": store.interruptions(session_id, run_id),
+            "steps": [self._run_step_summary(step) for step in steps],
+            "git": store.coding_evidence(session_id, run_id, CodingWorkspace(self._base_config.workdir)),
+        }
+
+    @staticmethod
+    def _run_step_summary(step: StepState) -> dict[str, Any]:
+        arguments, _ = parse_tool_arguments(step.arguments)
+        command = (arguments or {}).get("command")
+        path = (arguments or {}).get("path")
+        result = step.result
+        is_command = step.name == "bash"
+        return {
+            "id": step.step_id, "name": step.name, "ordinal": step.ordinal,
+            "status": step.status, "completed_at": step.completed_at,
+            "error": step.error if step.status == "recovery_required" else None,
+            "command": command if is_command and isinstance(command, str) else None,
+            "target": path if isinstance(path, str) else None,
+            "outcome": {
+                "output": result.get("content"), "exit_code": result.get("tool_exit_code"),
+                "status": result.get("tool_status"), "artifact_id": step.artifact_id,
+            } if is_command and result is not None else None,
+        }
+
+    async def prepare_coding_run_resume(
+        self, bot_id: str, session_id: str, run_id: str, *, background: bool = False,
+    ) -> TurnSource:
+        run = next((run for run in self.session_runs(bot_id, session_id) if run["run_id"] == run_id), None)
+        if run is None:
+            raise KeyError(run_id)
+        if not run["can_resume"] or (background and not run["resume_on_attach"]):
+            raise DurableRunError(f"This run is {run['status']}.")
+        bot = await self.get_bot(bot_id, session_id)
+        return TurnSource(bot, bot.resume_run_stream(run_id, stop_on_ask_user_question=True))
+
+    async def resolve_coding_run_step(
+        self, bot_id: str, session_id: str, run_id: str, step_id: str, output: str, *, is_error: bool,
+    ) -> None:
+        store = self._session_run_store(bot_id, session_id)
+        if store is None or not any(run.run_id == run_id for run in store.list_runs(session_id)):
+            raise KeyError(run_id)
+        with store.claim(session_id, run_id) as journal:
+            journal.resolve(step_id, output, is_error=is_error)
 
     @contextmanager
     def _guard_session_edit(self, bot_id: str, session_id: str, sessions: SessionManager) -> Iterator[None]:
@@ -1495,6 +1583,8 @@ class AgentManager:
 
     def _bot_chat_state(self, bot_id: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
         data = data if data is not None else self._bot_store.read_bot_json(bot_id)
+        if self._base_config.coding_workflow and bot_id != DEFAULT_BOT_ID:
+            return {"ready": False, "reason": "The local coding workspace is dedicated to the default bot."}
         if not self._bot_enabled(data):
             return {"ready": False, "reason": "This bot is disabled."}
 

@@ -382,3 +382,45 @@ async def test_scope_uses_configured_workspace_and_session_storage(tmp_path):
 
 if __name__ == "__main__":
     worker(Path(sys.argv[1]), sys.argv[2])
+
+
+@pytest.mark.asyncio
+async def test_explicit_stop_does_not_restore_in_background(tmp_path, monkeypatch):
+    monkeypatch.setenv("MINIBOT_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENAI_API_KEY", "durable-run-test")
+    manager = AgentManager(workdir=tmp_path)
+    manager._base_config.durable_execution = True
+    manager._base_config.mcp.enabled = False
+    manager._base_config.memory.enabled = False
+    manager._base_config.teams.enabled = False
+    session_id = manager.sessions_for("default").create()
+    bot = await manager.get_bot("default", session_id)
+    model_started = asyncio.Event()
+
+    async def model(**kwargs):
+        model_started.set()
+        await asyncio.Future()
+
+    async def no_stream(**kwargs):
+        raise RuntimeError("Test provider uses non-streaming output")
+
+    bot.agent.client.create_message_async = model
+    bot.agent.client.create_message_stream_async = no_stream
+
+    async def consume():
+        return [event async for event in bot.stream("Stop this request")]
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(model_started.wait(), timeout=5)
+        bot.cancel()
+        await asyncio.wait_for(consumer, timeout=5)
+        [run] = manager.session_runs("default", session_id)
+        assert run["status"] == "interrupted"
+        assert run["can_resume"] and not run["resume_on_attach"]
+        with pytest.raises(DurableRunError):
+            await manager.prepare_coding_run_resume("default", session_id, run["run_id"], background=True)
+    finally:
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        await bot.agent.close_client()

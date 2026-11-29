@@ -6,6 +6,8 @@ import type {
   Config,
   DeletedMessageResult,
   DeletedModelsResult,
+  DurableRunDetail,
+  DurableRunSummary,
   MemoryGraphResponse,
   MemoryNamespace,
   MemoryNodeDetail,
@@ -564,6 +566,37 @@ export async function* streamRegenerateSessionMessage(
       }),
     },
   );
+  if (!resp.ok) throw new Error(await resp.text());
+  yield* streamResponse(resp);
+}
+
+
+function sessionRunsPath(botId: string, sessionId: string) {
+  return `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/runs`;
+}
+
+export function listDurableRuns(botId: string, sessionId: string): Promise<DurableRunSummary[]> {
+  return apiGet(sessionRunsPath(botId, sessionId));
+}
+
+export function getDurableRun(botId: string, sessionId: string, runId: string): Promise<DurableRunDetail> {
+  return apiGet(`${sessionRunsPath(botId, sessionId)}/${encodeURIComponent(runId)}`);
+}
+
+export function resolveDurableStep(
+  botId: string, sessionId: string, runId: string, stepId: string, output: string, isError: boolean,
+): Promise<{ resolved: boolean }> {
+  return apiPost(
+    `${sessionRunsPath(botId, sessionId)}/${encodeURIComponent(runId)}/steps/${encodeURIComponent(stepId)}/resolve`,
+    { output, is_error: isError },
+  );
+}
+
+export async function* streamDurableRunResume(
+  botId: string, sessionId: string, runId: string,
+): AsyncGenerator<StreamEvent> {
+  const resp = await fetch(`${sessionRunsPath(botId, sessionId)}/${encodeURIComponent(runId)}/resume?background=true`, { method: "POST" });
+  if (resp.status === 409) return;
   if (!resp.ok) throw new Error(await resp.text());
   yield* streamResponse(resp);
 }

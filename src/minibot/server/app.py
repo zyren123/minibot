@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.types import Receive, Scope, Send
 
 from ..config.schema import WorkspaceMemoryProvider
+from ..core.run_store import DurableRunError
 from ..memory.remote_novelmemo import RemoteNovelMemoUnavailable
 from ..memory.source import MemoryWorkspaceChanged
 from ..memory.workspace import MemoryRevisionConflict
@@ -49,6 +50,7 @@ from .models import (
     MessageRegenerateRequest,
     MessageRegenerateResponse,
     SessionMessagesResponse,
+    ResolveRunStepRequest,
     SkillCreateRequest,
     SkillDeleteResponse,
     ModelCreateRequest,
@@ -80,6 +82,16 @@ def _memory_workspace_http_errors() -> Iterator[None]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="Permission denied while accessing memory") from exc
+
+
+@contextmanager
+def _run_http_errors() -> Iterator[None]:
+    try:
+        yield
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Session or run not found") from exc
+    except (DurableRunError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def _frame_stream_event(event: dict[str, Any]) -> str:
@@ -506,6 +518,43 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
             return manager.session_trace(bot_id, session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Session not found") from exc
+
+    @app.get("/api/bots/{bot_id}/sessions/{session_id}/runs")
+    def list_session_runs(bot_id: str, session_id: str, response: Response) -> list[dict[str, Any]]:
+        response.headers["Cache-Control"] = "no-store"
+        with _run_http_errors():
+            return manager.session_runs(bot_id, session_id)
+
+    @app.get("/api/bots/{bot_id}/sessions/{session_id}/runs/{run_id}")
+    def get_session_run(bot_id: str, session_id: str, run_id: str, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        with _run_http_errors():
+            return manager.session_run_detail(bot_id, session_id, run_id)
+
+    @app.post("/api/bots/{bot_id}/sessions/{session_id}/runs/{run_id}/resume")
+    async def resume_session_run(
+        bot_id: str, session_id: str, run_id: str, request: Request, *, background: bool = False,
+    ) -> StreamingResponse:
+        async def prepare() -> TurnSource:
+            with _run_http_errors():
+                return await manager.prepare_coding_run_resume(bot_id, session_id, run_id, background=background)
+
+        lock = await manager.session_lock(bot_id, session_id)
+        if lock.locked():
+            raise HTTPException(status_code=409, detail="This session already has a running request")
+        return _TurnStreamingResponse(request, session_id, StreamedTurn(lock, prepare), start="prepare_before_headers")
+
+    @app.post("/api/bots/{bot_id}/sessions/{session_id}/runs/{run_id}/steps/{step_id}/resolve")
+    async def resolve_session_run_step(
+        bot_id: str, session_id: str, run_id: str, step_id: str, req: ResolveRunStepRequest,
+    ) -> dict[str, bool]:
+        lock = await manager.session_lock(bot_id, session_id)
+        if lock.locked():
+            raise HTTPException(status_code=409, detail="This session already has a running request")
+        async with lock:
+            with _run_http_errors():
+                await manager.resolve_coding_run_step(bot_id, session_id, run_id, step_id, req.output, is_error=req.is_error)
+        return {"resolved": True}
 
     @app.post("/api/bots/{bot_id}/sessions/{session_id}/tool-approvals/{approval_id}")
     async def submit_tool_approval(

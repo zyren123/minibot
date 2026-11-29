@@ -81,6 +81,11 @@ class SubmitUserAnswerRequest(BaseModel):
     selected_option_value: str | None = None
 
 
+class ResolveRunStepRequest(BaseModel):
+    output: str = Field(min_length=1)
+    is_error: StrictBool = False
+
+
 class SubmitToolApprovalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

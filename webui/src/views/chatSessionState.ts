@@ -28,7 +28,8 @@ type RegenerateRun = {
   readonly messageId: string;
   readonly previousMessages: Message[];
 };
-export type ChatRun = SendRun | AnswerRun | RegenerateRun;
+type ResumeRun = { readonly kind: "resume"; readonly bot: ChatBot; readonly sessionId: string };
+export type ChatRun = SendRun | AnswerRun | RegenerateRun | ResumeRun;
 
 export type PendingToolApproval = ToolApprovalRequestEvent & { state: "pending" | "submitting" | "error" };
 type ApprovalDecision = { readonly selection: ChatSelection; readonly run: ChatRun; readonly id: string };
@@ -522,6 +523,14 @@ export class ChatSessionState {
     this.#savedLoad = null;
     this.#update({ messages: [...this.#snapshot.messages, { role: "user", content: text }] });
     return true;
+  }
+
+  beginResume(bot: ChatBot): ResumeRun | null {
+    const { activeRun, pendingQuestion, selection } = this.#snapshot;
+    if (!this.ownsBot(bot) || !selection.sessionId || activeRun || pendingQuestion) return null;
+    const run: ResumeRun = { kind: "resume", bot, sessionId: selection.sessionId };
+    this.#beginRun(run);
+    return run;
   }
 
   beginAnswer(bot: ChatBot, text: string): AnswerRun | null {

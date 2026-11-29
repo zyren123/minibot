@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import errno
 from hashlib import sha256
@@ -16,6 +16,7 @@ import sqlite3
 from typing import Any, Literal, TypeVar
 from uuid import UUID, uuid4
 
+from .coding_workspace import CodingWorkspace
 from .tool_args import parse_tool_arguments
 from .workspace import DockerContainer, WorkspaceIdentity
 
@@ -170,6 +171,21 @@ class RunStore:
                 );
                 CREATE INDEX IF NOT EXISTS runs_scope
                 ON runs(workspace_id, sessions_dir, session_id, created_at);
+                CREATE TABLE IF NOT EXISTS run_resume_holds (
+                    run_id TEXT PRIMARY KEY REFERENCES runs(run_id)
+                );
+                CREATE TABLE IF NOT EXISTS run_interruptions (
+                    run_id TEXT NOT NULL REFERENCES runs(run_id),
+                    segment INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    PRIMARY KEY (run_id, segment)
+                );
+                CREATE TABLE IF NOT EXISTS coding_runs (
+                    run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+                    base_commit TEXT NOT NULL,
+                    changes TEXT
+                );
                 CREATE TABLE IF NOT EXISTS checkpoints (
                     run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
                     version INTEGER NOT NULL,
@@ -298,6 +314,52 @@ class RunStore:
                 runs.append(run)
         return runs
 
+    def list_run_metadata(self, session_id: str) -> dict[str, tuple[str | None, bool]]:
+        with self._connection() as db:
+            rows = db.execute(
+                "SELECT runs.run_id, base_commit, run_resume_holds.run_id IS NOT NULL AS held "
+                "FROM runs LEFT JOIN coding_runs USING (run_id) LEFT JOIN run_resume_holds USING (run_id) "
+                "WHERE runs.workspace_id = ? AND runs.sessions_dir = ? AND runs.session_id = ?",
+                (self.workspace_id, self.sessions_dir, session_id),
+            ).fetchall()
+        return {row["run_id"]: (row["base_commit"], bool(row["held"])) for row in rows}
+
+    def interruptions(self, session_id: str, run_id: str) -> list[dict]:
+        run_id = _canonical_id(run_id)
+        with self._connection() as db:
+            self._find(db, session_id, run_id)
+            rows = db.execute(
+                "SELECT segment, status, recorded_at FROM run_interruptions WHERE run_id = ? ORDER BY segment",
+                (run_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def coding_evidence(self, session_id: str, run_id: str, workspace: CodingWorkspace) -> dict | None:
+        run_id = _canonical_id(run_id)
+        with self._connection() as db:
+            run = self._find(db, session_id, run_id)
+            row = db.execute("SELECT * FROM coding_runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        base = row["base_commit"]
+        if row["changes"] is not None:
+            return {"base_commit": base, "files": json.loads(row["changes"]), "snapshot": "saved"}
+        if run.owner_pid is not None or run.status in _TERMINAL:
+            return {"base_commit": base, "files": [], "snapshot": "unavailable"}
+        with self.claim(session_id, run_id):
+            # Recheck after taking the execution lock. The run may have finished meanwhile.
+            with self._connection() as db:
+                run = self._find(db, session_id, run_id)
+                row = db.execute("SELECT changes FROM coding_runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row["changes"] is not None:
+                return {"base_commit": base, "files": json.loads(row["changes"]), "snapshot": "saved"}
+            if run.status in _TERMINAL:
+                return {"base_commit": base, "files": [], "snapshot": "unavailable"}
+            return {
+                "base_commit": base, "files": [asdict(file) for file in workspace.changes(base)],
+                "snapshot": "working_copy",
+            }
+
     def list_steps(self, session_id: str, run_id: str) -> list[StepState]:
         run_id = _canonical_id(run_id)
         with self._connection() as db:
@@ -353,11 +415,23 @@ class RunStore:
         run_id = _canonical_id(run_id)
         with self._connection() as db:
             self._find(db, session_id, run_id)
-            return bool(db.execute(
+            updated = db.execute(
                 "UPDATE runs SET pause_requested = 1, updated_at = ? WHERE run_id = ? "
                 "AND owner_pid IS NOT NULL AND status IN ('running', 'waiting', 'waiting_child')",
                 (_now(), run_id),
-            ).rowcount)
+            ).rowcount
+            if updated:
+                db.execute("INSERT OR IGNORE INTO run_resume_holds VALUES (?)", (run_id,))
+            return bool(updated)
+
+    def hold_active_session_resume(self, session_id: str) -> None:
+        with self._connection() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO run_resume_holds "
+                "SELECT run_id FROM runs WHERE workspace_id = ? AND sessions_dir = ? "
+                "AND session_id = ? AND owner_pid IS NOT NULL",
+                (self.workspace_id, self.sessions_dir, session_id),
+            )
 
 
 class RunJournal:
@@ -368,12 +442,25 @@ class RunJournal:
 
     def create(
         self, messages: list[Message], parent_run_id: str | None, reasoning_effort: str | None,
+        *, coding_workspace: CodingWorkspace | None = None,
     ) -> None:
         with self.store._connection() as db:
+            if coding_workspace is not None:
+                db.execute("BEGIN IMMEDIATE")
+                active = db.execute(
+                    "SELECT runs.run_id FROM runs JOIN coding_runs USING (run_id) WHERE workspace_id = ? "
+                    "AND status NOT IN ('completed', 'failed', 'abandoned')",
+                    (self.store.workspace_id,),
+                ).fetchone()
+                if active:
+                    raise DurableRunError(f"Resume or abandon coding run {active['run_id']} first.")
+                base = coding_workspace.baseline()
             self.store._require_resolved_session(db, self.session_id)
             self._insert_run(
                 db, self.run_id, self.session_id, self.store.workspace_id, messages, parent_run_id, reasoning_effort,
             )
+            if coding_workspace is not None:
+                db.execute("INSERT INTO coding_runs VALUES (?, ?, NULL)", (self.run_id, base))
 
     def _insert_run(
         self, db: sqlite3.Connection, run_id: str, session_id: str, workspace_id: str,
@@ -510,6 +597,7 @@ class RunJournal:
     def start_segment(self) -> int:
         with self.store._connection() as db:
             waiting_child = self._waiting_child(db)
+            db.execute("DELETE FROM run_resume_holds WHERE run_id = ?", (self.run_id,))
             db.execute(
                 "UPDATE runs SET status = ?, segment = segment + 1, owner_pid = ?, "
                 "pause_requested = 0, wait_reason = ?, error = NULL, updated_at = ? WHERE run_id = ?",
@@ -518,7 +606,13 @@ class RunJournal:
             )
         return self.state().segment
 
-    def end_segment(self, status: RunStatus, *, error: str | None = None) -> None:
+    def end_segment(
+        self, status: RunStatus, *, error: str | None = None, coding_workspace: CodingWorkspace | None = None,
+        hold_resume: bool = False,
+    ) -> None:
+        if hold_resume:
+            with self.store._connection() as db:
+                db.execute("INSERT OR IGNORE INTO run_resume_holds VALUES (?)", (self.run_id,))
         run = self.state()
         if run.status == "completed":
             return
@@ -529,12 +623,26 @@ class RunJournal:
             if status == "waiting" and recovered.wait_reason == "user_question":
                 return
         with self.store._connection() as db:
+            if status in _TERMINAL and coding_workspace is not None:
+                self._save_coding_evidence(db, coding_workspace)
             self._set_status(db, status, error=error)
+
+    def _save_coding_evidence(self, db: sqlite3.Connection, workspace: CodingWorkspace) -> None:
+        row = db.execute("SELECT base_commit FROM coding_runs WHERE run_id = ?", (self.run_id,)).fetchone()
+        if row is not None:
+            changes = [asdict(file) for file in workspace.changes(row["base_commit"])]
+            db.execute("UPDATE coding_runs SET changes = ? WHERE run_id = ?", (_encode(changes), self.run_id))
 
     def _set_status(
         self, db: sqlite3.Connection, status: RunStatus, *,
         wait_reason: WaitReason | None = None, error: str | None = None,
     ) -> None:
+        if status in {"interrupted", "recovery_required"}:
+            db.execute(
+                "INSERT OR IGNORE INTO run_interruptions "
+                "SELECT run_id, segment, ?, ? FROM runs WHERE run_id = ? AND owner_pid IS NOT NULL",
+                (status, _now(), self.run_id),
+            )
         db.execute(
             "UPDATE runs SET status = ?, owner_pid = NULL, wait_reason = ?, error = ?, "
             "pause_requested = 0, updated_at = ? WHERE run_id = ?",
@@ -727,7 +835,7 @@ class RunJournal:
             }, error=output if is_error else None)
             self._set_status(db, "interrupted")
 
-    def abandon(self) -> None:
+    def abandon(self, *, coding_workspace: CodingWorkspace | None = None) -> None:
         with self.store._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             run = self.store._find(db, self.session_id, self.run_id)
@@ -742,4 +850,6 @@ class RunJournal:
                 (self.run_id,),
             ).fetchone():
                 raise DurableRunError("Resolve or abandon the child runs before abandoning this run.")
+            if coding_workspace is not None:
+                self._save_coding_evidence(db, coding_workspace)
             self._set_status(db, "abandoned")

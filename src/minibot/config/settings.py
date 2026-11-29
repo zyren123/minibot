@@ -479,6 +479,7 @@ def load_config(
         tool_permissions=_parse_tool_permissions(default_config.get("tool_permissions", {})),
         file_checkpoints=default_config.get("file_checkpoints", False),
         durable_execution=default_config.get("durable_execution", False),
+        coding_workflow=default_config.get("coding_workflow", False),
     )
 
     validate_workspace_runtime(config)

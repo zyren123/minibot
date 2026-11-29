@@ -14,6 +14,7 @@ from ..agent import Agent, UserInterruptedError
 from ..config import Config, load_config
 from ..config.workspace import validate_workspace_runtime
 from ..core.model_context import ContextWindowExceeded
+from ..core.coding_workspace import CodingWorkspace
 from ..core.run_store import ChildRun, DurableRunError, DurableRunPaused, RunState, RunStore, StepState
 from ..core.runtime_budget import RuntimeBudgetExceeded
 from ..events import StreamEvent
@@ -565,7 +566,7 @@ class Minibot:
     def abandon_run(self, run_id: str) -> None:
         """Close an unfinished run after the active owner exits."""
         with self._durable_store().claim(self.session_id, run_id) as journal:
-            journal.abandon()
+            journal.abandon(coding_workspace=CodingWorkspace(self.agent.workdir))
             if self._session_manager is not None:
                 PendingQuestions(self._session_manager, self.session_id).abandon_durable_run(journal.run_id)
 
@@ -687,6 +688,9 @@ class Minibot:
 
     def cancel(self) -> None:
         """Best-effort cancel of the active generation (if any)."""
+        store = self.agent.run_store
+        if store is not None:
+            store.hold_active_session_resume(self.session_id)
         q = self._active_interrupt_queue
         if q is not None:
             try:
@@ -1051,6 +1055,7 @@ class Minibot:
         parent_run_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, int] | None]:
         pre_len = len(self.messages)
+        published: set[str] = set()
         usage: dict[str, int] | None = None
         interrupted_error: UserInterruptedError | None = None
         parent_user_message_id = _last_user_message_id(self.messages)
@@ -1061,11 +1066,17 @@ class Minibot:
                 "parent_run_id": parent_run_id,
             }
 
+        def publish_compaction(messages: list[dict[str, Any]]) -> None:
+            if self._session_manager is not None:
+                self._session_manager.store.project_durable_messages(self.session_id, messages)
+                published.update(message["message_id"] for message in messages if message.get("message_id"))
+
         try:
             await self.agent.run_loop(
                 self.messages,
                 interrupt_queue=interrupt_queue,
                 reasoning_effort=reasoning_effort,
+                publish_messages=publish_compaction,
                 **trace_options,
             )
         except UserInterruptedError as exc:
@@ -1081,9 +1092,9 @@ class Minibot:
             }
             self.messages.append(error_msg)
 
-        new_messages = self.messages[pre_len:] if len(self.messages) >= pre_len else self.messages
+        new_messages = self.messages if published else self.messages[pre_len:]
         if self._session_manager is not None:
-            persisted_ids = self._persisted_ids_for_active_run()
+            persisted_ids = self._persisted_ids_for_active_run() | published
             for msg in new_messages:
                 message_id = msg.get("message_id")
                 if isinstance(message_id, str) and message_id in persisted_ids:
