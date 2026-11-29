@@ -1,6 +1,6 @@
 [project]
 name = "minibotclaw"
-version = "0.1.7"
+version = "0.1.8"
 description = "A minimal, framework-free AI agent toolkit for learning, local automation, and MCP-powered workflows."
 readme = "README.md"
 requires-python = ">=3.12"
