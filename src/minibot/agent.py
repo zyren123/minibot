@@ -68,7 +68,10 @@ from .skills.loader import SkillLoader
 from .subagents.registry import AgentRegistry
 from .subagents.executor import SubagentExecutor
 from .subagents.durable import DurableSubagents
-from .session.compaction import CompactionCheckpoint, active_compaction_id, message_id
+from .session.compaction import (
+    CheckpointPublicationError, CompactionCheckpoint, CompactionSnapshot, active_compaction_id, message_id,
+    restore_compaction,
+)
 from .hooks.events import HookEvent
 from .hooks.manager import HookManager
 from .mcp.manager import MCPManager
@@ -1223,16 +1226,13 @@ You are now live. Await instructions and begin the loop.""",
             if state.status in {"failed", "abandoned", "recovery_required"}:
                 raise DurableRunError(f"Durable run {journal.run_id} is {state.status}.")
             checkpoint = journal.checkpoint()
+            restore_compaction(checkpoint, publish_messages, completed=state.status == "completed")
             if state.status == "completed":
-                if publish_messages is not None:
-                    publish_messages(checkpoint.messages)
                 return checkpoint.messages
             messages[:] = checkpoint.messages
             if reasoning_effort is None:
                 reasoning_effort = checkpoint.reasoning_effort
             if checkpoint.finished:
-                if publish_messages is not None:
-                    publish_messages(messages)
                 journal.end_segment("completed", coding_workspace=CodingWorkspace(self.workdir))
                 return messages
             if durable_answer is not None:
@@ -1257,6 +1257,9 @@ You are now live. Await instructions and begin the loop.""",
                 journal=journal, durable_answer=durable_answer, shared_budget=shared_budget,
                 publish_messages=publish_messages,
             )
+        except CheckpointPublicationError:
+            journal.end_segment("interrupted")
+            raise
         except (DurableRunPaused, RuntimeBudgetExceeded, asyncio.CancelledError, KeyboardInterrupt) as exc:
             journal.end_segment("interrupted", hold_resume=not isinstance(exc, asyncio.CancelledError))
             if publish_messages is not None:
@@ -1379,7 +1382,7 @@ You are now live. Await instructions and begin the loop.""",
         except UserInterruptedError:
             status = "waiting_for_user" if trace is not None and trace.waiting else "interrupted"
             raise
-        except (DurableRunPaused, asyncio.CancelledError, KeyboardInterrupt):
+        except (CheckpointPublicationError, DurableRunPaused, asyncio.CancelledError, KeyboardInterrupt):
             status = "interrupted"
             raise
         finally:
@@ -1462,9 +1465,9 @@ You are now live. Await instructions and begin the loop.""",
             }
             if scopes:
                 marker["repository_rule_paths"] = scopes
-            projected = [marker, *plan.retained]
+            snapshot = CompactionSnapshot(marker, plan.retained)
             prepared = prepare_model_request(
-                projected, system, tools, plan.output_tokens, window_tokens=window,
+                snapshot.messages, system, tools, plan.output_tokens, window_tokens=window,
                 tool_output_chars=llm.max_tool_output_chars, trim_history=False,
             )
             if prepared.max_tokens < plan.output_tokens:
@@ -1488,17 +1491,9 @@ You are now live. Await instructions and begin the loop.""",
                 print_system(f"Warning: Context compaction failed: {exc}")
             return
 
-        if journal is not None:
-            if publish_messages is not None:
-                publish_messages(messages)
-            journal.save_messages(projected, complete=turn_complete)
-            messages[:] = projected
-            if publish_messages is not None:
-                publish_messages(messages)
-        else:
-            if publish_messages is not None:
-                publish_messages([*messages, marker])
-            messages[:] = projected
+        snapshot.commit(
+            messages, journal=journal, publish_messages=publish_messages, turn_complete=turn_complete,
+        )
 
         if trace is not None:
             trace.record_compaction(compaction_id, status="completed", trigger=trigger, checkpoint=checkpoint)

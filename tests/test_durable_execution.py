@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 import pytest
@@ -18,6 +19,7 @@ from src.minibot.core.run_store import DurableRunBusy, DurableRunError, DurableR
 from src.minibot.core.runtime_budget import RuntimeBudgetExceeded
 from src.minibot.core.workspace import legacy_workspace_identity
 from src.minibot.server.manager import AgentManager
+from src.minibot.session.store import SessionStore
 
 
 def append_line(path, line):
@@ -56,6 +58,10 @@ def response(*calls):
                         "message": {"content": "" if calls else "done", "tool_calls": list(calls)}}]}
 
 
+async def no_stream(**kwargs):
+    raise RuntimeError("Test provider uses non-streaming output")
+
+
 def use_model(bot, root, *, before_request=None, calls=None):
     if calls is None:
         calls = [call("effect", {"label": "first"}), call("effect", {"label": "second"})]
@@ -68,14 +74,51 @@ def use_model(bot, root, *, before_request=None, calls=None):
             msg.get("role") == "tool" or msg.get("content") == "Antwort" for msg in messages
         ) else response(*calls)
 
-    async def no_stream(**kwargs):
-        raise RuntimeError("Test provider uses non-streaming output")
-
     bot.agent.client.create_message_async = model
     bot.agent.client.create_message_stream_async = no_stream
 
 
+def prepare_compaction(root, *, finished):
+    bot = bot_for(root)
+    bot.config.llm.max_context_tokens = 22_000
+    bot.config.llm.max_tokens = 800
+    originals = ["Earlier constraint " + "约" * (0 if finished else 10_000), "以前的答复",
+                 "Recent request " + "近" * (0 if finished else 4_500), "最近的答复",
+                 "Current request " + "新" * (0 if finished else 4_200)]
+    bot._session_manager.overwrite(bot.session_id, [
+        {"role": role, "message_id": f"original-{index}", "content": content}
+        for index, (role, content) in enumerate(zip(["user", "assistant"] * 2, originals[:4], strict=True))
+    ])
+
+    async def model(*, system, **kwargs):
+        reply = response()
+        if system.startswith("Summarize the earlier conversation"):
+            reply["choices"][0]["message"]["content"] = "原文摘要"
+        else:
+            assert finished
+            reply["usage"] = {"prompt_tokens": 17_999, "completion_tokens": 1, "total_tokens": 18_000}
+        return reply
+
+    bot.agent.client.create_message_async = model
+    return bot, originals
+
+
 def worker(root, fault):
+    if fault in {"before_compaction_marker", "before_finished_compaction_marker"}:
+        finished = fault == "before_finished_compaction_marker"
+        bot, originals = prepare_compaction(root, finished=finished)
+        save = RunJournal.save_messages
+
+        def save_then_stop(journal, messages, *, complete=False):
+            save(journal, messages, complete=complete)
+            if messages[0].get("is_compaction"):
+                assert complete == finished
+                os._exit(77)
+
+        RunJournal.save_messages = save_then_stop
+        asyncio.run(bot.chat(originals[-1]))
+        return
+
     def stop(detail="ready"):
         (root / "ready").write_text(detail, encoding="utf-8")
         while True:
@@ -536,6 +579,142 @@ async def test_compaction_preserves_original_prompt_and_completed_tool_in_jsonl(
     assert any(message.get("is_compaction") for message in stored)
     assert stored[-2]["content"] == "done"
     assert stored[-1]["compaction"]["after_message_id"] == stored[-2]["message_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished", [False, True])
+async def test_resume_publishes_committed_compaction_before_using_it(tmp_path, monkeypatch, finished):
+    fault = "before_finished_compaction_marker" if finished else "before_compaction_marker"
+    child = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), str(tmp_path), fault],
+        capture_output=True, text=True, encoding="utf-8", timeout=15,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+    )
+    assert child.returncode == 77, (child.stdout, child.stderr)
+
+    read_text = Path.read_text
+    named_temporary_file = tempfile.NamedTemporaryFile
+
+    def read_utf8(path, *args, **kwargs):
+        if path.name == "recovery.jsonl":
+            assert kwargs.get("encoding") == "utf-8"
+        return read_text(path, *args, **kwargs)
+
+    def write_utf8(*args, **kwargs):
+        if kwargs.get("prefix") == ".recovery.jsonl.":
+            assert kwargs.get("encoding") == "utf-8"
+        return named_temporary_file(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_utf8)
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", write_utf8)
+    reopened = bot_for(tmp_path)
+    reopened.config.llm.max_context_tokens = 22_000
+    reopened.config.llm.max_tokens = 800
+    sessions = SessionStore(tmp_path / "sessions")
+    [run] = reopened.list_runs(incomplete_only=True)
+    with reopened.agent.run_store.claim(reopened.session_id, run.run_id) as journal:
+        checkpoint = journal.checkpoint()
+    assert checkpoint.finished == finished
+    marker = checkpoint.messages[0]
+    assert marker["content"] == "原文摘要"
+    before = sessions.load_transcript(reopened.session_id)
+    assert len(before) == (6 if finished else 5)
+    assert not any(row.get("is_compaction") for row in before)
+    assert marker["compaction"]["after_message_id"] == before[-1]["message_id"]
+    requests = []
+
+    async def model(*, messages, **kwargs):
+        requests.append(messages)
+        [visible_marker] = [row for row in sessions.load_transcript(reopened.session_id) if row.get("is_compaction")]
+        assert visible_marker == marker
+        assert [row["message_id"] for row in messages if row.get("is_compaction")] == [marker["message_id"]]
+        assert not any(row.get("message_id") == "original-0" for row in messages)
+        return response()
+
+    reopened.agent.client.create_message_async = model
+    reopened.agent.client.create_message_stream_async = no_stream
+    events = [event async for event in reopened.resume_run_stream(run.run_id)]
+    assert not any(event["type"] == "context_compaction" for event in events)
+    resumed = await reopened.resume_run(run.run_id)
+    assert resumed.assistant_text == "done"
+    assert len(requests) == (0 if finished else 1)
+    after = sessions.load_transcript(reopened.session_id)
+    assert after[:len(before)] == before
+    assert after[len(before)] == marker
+    assert [row["content"] for row in after[len(before) + 1:]] == ([] if finished else ["done"])
+    [completed] = reopened.list_runs()
+    assert completed.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_compaction_publication_io_error_leaves_durable_run_resumable(tmp_path, monkeypatch):
+    bot, originals = prepare_compaction(tmp_path, finished=False)
+    write_jsonl = SessionStore._write_jsonl_atomic
+
+    def reject_marker(path, messages):
+        if any(row.get("is_compaction") for row in messages):
+            raise OSError("session storage unavailable")
+        write_jsonl(path, messages)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(SessionStore, "_write_jsonl_atomic", staticmethod(reject_marker))
+        with pytest.raises(DurableRunError, match="compaction checkpoint"):
+            await bot.chat(originals[-1])
+    [run] = bot.list_runs(incomplete_only=True)
+    assert run.status == "interrupted"
+    sessions = SessionStore(tmp_path / "sessions")
+    assert [row["content"] for row in sessions.load_transcript(bot.session_id)] == originals
+
+    reopened = bot_for(tmp_path)
+    reopened.config.llm.max_context_tokens = 22_000
+    reopened.config.llm.max_tokens = 800
+
+    async def model(*, messages, **kwargs):
+        assert messages[0]["content"] == "原文摘要"
+        assert sessions.load_transcript(bot.session_id)[-1]["message_id"] == messages[0]["message_id"]
+        return response()
+
+    reopened.agent.client.create_message_async = model
+    assert (await reopened.resume_run(run.run_id)).assistant_text == "done"
+    assert [row["content"] for row in sessions.load_transcript(bot.session_id)] == [*originals, "原文摘要", "done"]
+
+
+@pytest.mark.asyncio
+async def test_durable_compaction_without_transcript_keeps_sdk_history_current(tmp_path):
+    config = Config(
+        workdir=tmp_path, app_home=tmp_path / "home",
+        llm=LLMConfig(api_key="test", stream_enabled=False, max_context_tokens=22_000, max_tokens=800),
+        hooks=HooksConfig(enabled=False), memory=MemoryConfig(enabled=False), teams=TeamsConfig(enabled=False),
+        session=SessionConfig(enabled=False, sessions_dir=str(tmp_path / "sessions")),
+    )
+    bot = bot_for(tmp_path, config=config)
+    bot.messages = [
+        {"role": "user", "message_id": "old", "content": "约" * 10_000},
+        {"role": "assistant", "message_id": "old-reply", "content": "以前的答复"},
+        {"role": "user", "message_id": "recent", "content": "近" * 4_500},
+        {"role": "assistant", "message_id": "recent-reply", "content": "最近的答复"},
+    ]
+
+    async def model(*, system, messages, **kwargs):
+        if system.startswith("Summarize the earlier conversation"):
+            reply = response()
+            reply["choices"][0]["message"]["content"] = "原文摘要"
+            return reply
+        assert bot.messages == messages
+        if any(message["role"] == "tool" for message in messages):
+            return response()
+        return response(call("effect", {"label": "settled"}))
+
+    bot.agent.client.create_message_async = model
+    result = await bot.chat("新" * 4_200)
+    assert result.assistant_text == "done"
+    assert result.messages[0]["content"] == "原文摘要"
+    [run] = bot.list_runs()
+    reopened = bot_for(tmp_path, config=config)
+    for _ in range(2):
+        resumed = await reopened.resume_run(run.run_id)
+        assert reopened.messages == resumed.messages == result.messages
+    assert not list((tmp_path / "sessions").rglob("*.jsonl"))
 
 
 @pytest.mark.asyncio

@@ -1124,20 +1124,22 @@ class Minibot:
             raise RuntimeError("Generation is already running on this bot")
         self._active_durable_segment = True
         session_id = self.session_id
+        sessions = self._session_manager
         working = list(self.messages)
 
         def seed() -> list[dict[str, Any]]:
-            messages = self._session_manager.load(session_id) if self._session_manager is not None else working[:]
+            messages = sessions.load(session_id) if sessions is not None else working[:]
             if prompt is not None:
                 messages.append({"role": "user", "content": prompt, "message_id": _new_message_id()})
             return messages
 
-        def publish(messages: list[dict[str, Any]]) -> None:
-            if self._session_manager is None:
-                self.messages = messages
-                return
-            self._session_manager.store.project_durable_messages(session_id, messages)
-            PendingQuestions(self._session_manager, session_id).clear_durable_answer(messages)
+        publish = None
+        if sessions is None:
+            self.messages = working
+        else:
+            def publish(messages: list[dict[str, Any]]) -> None:
+                sessions.store.project_durable_messages(session_id, messages)
+                PendingQuestions(sessions, session_id).clear_durable_answer(messages)
 
         try:
             result = await self.agent.run_loop(
@@ -1145,11 +1147,13 @@ class Minibot:
                 run_id=run_id, parent_run_id=parent_run_id, resume_run_id=resume_run_id,
                 durable_answer=durable_answer, seed_messages=seed, publish_messages=publish,
             )
+            if sessions is None:
+                self.messages = result
             return result, _last_assistant_usage(result)
         finally:
             self._active_durable_segment = False
-            if self._session_manager is not None:
-                self.messages = self._session_manager.load(session_id)
+            if sessions is not None:
+                self.messages = sessions.load(session_id)
 
     async def _run_once(
         self,
