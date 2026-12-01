@@ -68,9 +68,14 @@ def records(directory):
         assert all(set(row) <= common | allowed[row["event"]] for row in run)
         starts = [row for row in run if row["event"] == "tool_start"]
         ends = [row for row in run if row["event"] == "tool_end"]
-        assert [row["invocation_id"] for row in starts] == [row["invocation_id"] for row in ends]
-        assert len({row["invocation_id"] for row in starts}) == len(starts)
-        assert all(row["duration_ms"] >= 0 for row in ends)
+        by_invocation = {row["invocation_id"]: row for row in starts}
+        assert len(by_invocation) == len(starts) == len(ends)
+        assert by_invocation.keys() == {row["invocation_id"] for row in ends}
+        for end in ends:
+            start = by_invocation[end["invocation_id"]]
+            assert start["sequence"] < end["sequence"]
+            assert (start["tool_call_id"], start["tool_name"]) == (end["tool_call_id"], end["tool_name"])
+            assert end["duration_ms"] >= 0
         model_starts = [row["invocation_id"] for row in run if row["event"] == "model_start"]
         model_ends = [row["invocation_id"] for row in run if row["event"] == "model_end"]
         assert model_starts == model_ends

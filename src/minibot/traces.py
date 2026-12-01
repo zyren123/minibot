@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -26,6 +27,8 @@ RunStatus = Literal[
 SubagentStatus = Literal["completed", "failed", "interrupted", "budget_exceeded", "context_window_exceeded"]
 CompactionStatus = Literal["completed", "failed", "skipped"]
 CompactionTrigger = Literal["usage", "estimate"]
+
+_ACTIVE_TOOLS: ContextVar[dict[str, str]] = ContextVar("trace_active_tools", default={})
 
 _CHECKPOINT_FIELDS = (
     "version", "covered_through_message_id", "first_retained_message_id", "after_message_id",
@@ -149,7 +152,7 @@ class RunTrace:
         self.session_id = session_id
         self.started = time.monotonic()
         self.sequence = 0
-        self.pending: Invocation | None = None
+        self._pending: dict[str, Invocation] = {}
         self._subagent: SubagentTrace | None = None
         self.waiting = False
         self._file: TextIO | None = None
@@ -223,10 +226,20 @@ class RunTrace:
         except (OSError, ValueError):
             self._disable()
 
+    def _active_tool(self) -> Invocation | None:
+        invocation_id = _ACTIVE_TOOLS.get().get(self.run_id)
+        return self._pending.get(invocation_id) if invocation_id is not None else None
+
     def finish_tool(self, *, status: str, is_error: bool, **fields: Any) -> None:
-        invocation, self.pending = self.pending, None
-        if invocation is None:
-            return
+        invocation = self._active_tool()
+        if invocation is not None:
+            self._finish_tool(invocation, status=status, is_error=is_error, **fields)
+
+    def _finish_tool(self, invocation: Invocation, *, status: str, is_error: bool, **fields: Any) -> None:
+        del self._pending[invocation.id]
+        active = _ACTIVE_TOOLS.get()
+        if active.get(self.run_id) == invocation.id:
+            _ACTIVE_TOOLS.set({run_id: item for run_id, item in active.items() if run_id != self.run_id})
         if self._subagent is not None:
             if status == "timeout":
                 self._finish_subagent("budget_exceeded", budget_limit="max_wall_time")
@@ -244,7 +257,7 @@ class RunTrace:
             child.close(status, budget_limit=budget_limit)
 
     def link_durable_child(self, child_run_id: str, parent_step_id: str, agent_type: str) -> None:
-        invocation = self.pending
+        invocation = self._active_tool()
         self._write(
             "durable_child", child_run_id=child_run_id, parent_step_id=parent_step_id,
             agent_type=agent_type, parent_invocation_id=invocation.id if invocation is not None else None,
@@ -252,7 +265,7 @@ class RunTrace:
 
     @contextmanager
     def subagent(self, agent_type: str) -> Iterator[SubagentTrace | None]:
-        parent = self.pending
+        parent = self._active_tool()
         if self._file is None or parent is None or parent.name != "Task" or self._subagent is not None:
             yield None
             return
@@ -276,7 +289,7 @@ class RunTrace:
             self._finish_subagent("completed")
 
     def observe_artifact(self, event: ArtifactEvent, metadata: ArtifactMetadata) -> None:
-        invocation = self.pending
+        invocation = self._active_tool()
         if not isinstance(invocation, Invocation):
             return
         self._write(
@@ -295,7 +308,8 @@ class RunTrace:
                 uuid.uuid4().hex, event.get("tool_call_id", ""),
                 event.get("tool_name", ""), time.monotonic(),
             )
-            self.pending = invocation
+            self._pending[invocation.id] = invocation
+            _ACTIVE_TOOLS.set({**_ACTIVE_TOOLS.get(), self.run_id: invocation.id})
             self._write(
                 "tool_start", invocation_id=invocation.id,
                 tool_call_id=invocation.call_id, tool_name=invocation.name, **message,
@@ -326,7 +340,9 @@ class RunTrace:
             self._write("run_resumed", **message)
 
     def close(self, status: RunStatus, *, budget_limit: str | None = None) -> None:
-        self.finish_tool(status="interrupted" if status == "interrupted" else "error", is_error=True)
+        tool_status = "interrupted" if status == "interrupted" else "error"
+        for invocation in tuple(self._pending.values()):
+            self._finish_tool(invocation, status=tool_status, is_error=True)
         fields = {"budget_limit": budget_limit} if budget_limit is not None else {}
         self._write("run_end", status=status, duration_ms=(time.monotonic() - self.started) * 1000, **fields)
         file, self._file = self._file, None

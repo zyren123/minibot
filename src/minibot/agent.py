@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import Awaitable, AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, nullcontext
 from contextlib import suppress
 from contextvars import ContextVar
@@ -11,7 +11,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import uuid
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from .config import Config, HooksConfig, get_config
 from .config.workspace import validate_workspace_runtime
@@ -90,6 +90,7 @@ from .utils.output import (
 )
 
 AgentRole = Literal["solo", "lead", "teammate"]
+_ToolOperationResult = TypeVar("_ToolOperationResult")
 _TEAM_TOOL_NAMES = (
     "TeamCreate",
     "TeamMembers",
@@ -723,11 +724,27 @@ You are now live. Await instructions and begin the loop.""",
         answer = await self.ask_user_handler(question)
         return self._normalize_ask_user_answer(answer, question=question)
 
-    def _durable_retry_allowed(self, name: str) -> bool:
-        if self.hook_manager.enabled and (
+    def _has_tool_hooks(self) -> bool:
+        return self.hook_manager.enabled and bool(
             self.hook_manager.get_hooks(HookEvent.PRE_TOOL_CALL)
             or self.hook_manager.get_hooks(HookEvent.POST_TOOL_CALL)
-        ):
+        )
+
+    def _can_parallelize_read(self, name: str) -> bool:
+        read_type = {"read_file": ReadFileTool, "list_dir": ListDirTool}.get(name)
+        if read_type is None or self._has_tool_hooks() or type(self.workspace_backend) is not LocalBackend:
+            return False
+        tool = self.tool_registry.get(name)
+        if type(tool) is not read_type or tool.backend is not self.workspace_backend:
+            return False
+        permissions = current_permissions.get()
+        return (
+            permissions is None or permissions.policy.mode == "off"
+            or permissions.policy.rules.get(name, permissions.policy.default) == "allow"
+        )
+
+    def _durable_retry_allowed(self, name: str) -> bool:
+        if self._has_tool_hooks():
             return False
         tool = self.tool_registry.get(name)
         if type(tool) in (ReadFileTool, ListDirTool):
@@ -786,20 +803,35 @@ You are now live. Await instructions and begin the loop.""",
             permissions is not None and permissions.policy.mode != "off"
             and permissions.policy.rules.get(name, permissions.policy.default) == "ask"
         )
-        if interrupt_queue is None or not (may_wait_for_approval or isinstance(tool, (BashTool, TaskTool, JournalTool))):
+        async def execute() -> ToolOutcome:
             return await self._execute_tool_with_hooks(name, args, **({"durable": durable} if durable else {}))
+
+        if may_wait_for_approval or isinstance(tool, (BashTool, TaskTool, JournalTool)):
+            return await self._interruptible_tool_operation(execute, interrupt_queue)
+        return await execute()
+
+    @staticmethod
+    def _check_for_tool_interrupt(interrupt_queue: asyncio.Queue[None]) -> None:
         try:
             interrupt_queue.get_nowait()
         except asyncio.QueueEmpty:
-            pass
-        else:
-            raise UserInterruptedError("Interrupted by user")
+            return
+        raise UserInterruptedError("Interrupted by user")
+
+    async def _interruptible_tool_operation(
+        self,
+        operation: Callable[[], Awaitable[_ToolOperationResult]],
+        interrupt_queue: asyncio.Queue[None] | None,
+    ) -> _ToolOperationResult:
+        if interrupt_queue is None:
+            return await operation()
+        self._check_for_tool_interrupt(interrupt_queue)
         cleanup_error = None
 
-        async def run_owned():
+        async def run_owned() -> _ToolOperationResult:
             nonlocal cleanup_error
             try:
-                return await self._execute_tool_with_hooks(name, args, **({"durable": durable} if durable else {}))
+                return await operation()
             except ExecutionCleanupCancelledError as exc:
                 cleanup_error = str(exc)
                 raise
@@ -1709,7 +1741,7 @@ You are now live. Await instructions and begin the loop.""",
                 else:
                     print_tool_call(f"{prefix}> {call.name}({_format_tool_args(args)})")
 
-        async def execute(invocation: ToolInvocation) -> ToolOutcome:
+        async def execute(invocation: ToolInvocation, grouped: bool) -> ToolOutcome:
             call, args = invocation.call, invocation.arguments
             if invocation.invalid:
                 output = (
@@ -1727,7 +1759,10 @@ You are now live. Await instructions and begin the loop.""",
                 )
             tool_status_ctx = (
                 status(f"[bright_black]Running {call.name}…[/]")
-                if not invocation.is_question and call.name != "Task" and self.status_enabled and self._ui_enabled()
+                if (
+                    not grouped and not invocation.is_question and call.name != "Task"
+                    and self.status_enabled and self._ui_enabled()
+                )
                 else nullcontext()
             )
             durable_opts = {"durable": invocation.durable} if invocation.durable is not None else {}
@@ -1736,7 +1771,7 @@ You are now live. Await instructions and begin the loop.""",
                     if invocation.is_question:
                         return await self._execute_tool_with_hooks(call.name, args, **durable_opts)
                     return await self._execute_interruptible_tool(
-                        call.name, args, interrupt_queue, **durable_opts,
+                        call.name, args, None if grouped else interrupt_queue, **durable_opts,
                     )
 
         async def report_result(invocation: ToolInvocation, result: dict[str, Any], outcome: ToolOutcome) -> None:
@@ -1779,10 +1814,17 @@ You are now live. Await instructions and begin the loop.""",
                 "selected_option_value": answer["selected_option_value"],
             }, trace_message_id=answer["message_id"])
 
+        async def run_read_group(operation: Callable[[], Awaitable[int]]) -> int:
+            index = await self._interruptible_tool_operation(operation, interrupt_queue)
+            if interrupt_queue is not None:
+                self._check_for_tool_interrupt(interrupt_queue)
+            return index
+
         await batch.run(
             messages, budget,
             new_message_id=self._new_message_id,
-            report_call=report_call, execute=execute, report_result=report_result,
+            report_call=report_call, parallel_read=self._can_parallelize_read, run_read_group=run_read_group,
+            execute=execute, report_result=report_result,
             receive_answer=receive_answer, report_answer=report_answer, publish_messages=publish_messages,
         )
 

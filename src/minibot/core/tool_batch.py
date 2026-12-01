@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 import json
@@ -11,6 +12,9 @@ from .runtime_budget import RuntimeBudget, RuntimeBudgetExceeded
 from .tool_args import parse_tool_arguments
 from ..tools.builtin.ask_user import normalize_ask_user_prompt_and_options
 from ..tools.result import ToolOutcome
+
+
+_MAX_PARALLEL_READS = 4
 
 
 def is_ask_user_tool(name: str) -> bool:
@@ -78,7 +82,9 @@ class ToolBatch:
         *,
         new_message_id: Callable[[], str],
         report_call: Callable[[ToolInvocation], Awaitable[None]],
-        execute: Callable[[ToolInvocation], Awaitable[ToolOutcome]],
+        parallel_read: Callable[[str], bool],
+        run_read_group: Callable[[Callable[[], Awaitable[int]]], Awaitable[int]],
+        execute: Callable[[ToolInvocation, bool], Awaitable[ToolOutcome]],
         report_result: Callable[[ToolInvocation, Message, ToolOutcome], Awaitable[None]],
         receive_answer: Callable[[Message], Awaitable[Message]],
         report_answer: Callable[[Message], Awaitable[None]],
@@ -124,7 +130,12 @@ class ToolBatch:
             if journal is None:
                 messages.append(answer)
 
-        for call, step in self._calls:
+        async def run_slot(
+            call: ModelToolCall,
+            step: StepState | None,
+            admit_read: Callable[[], Awaitable[None]] | None = None,
+        ) -> Message | None:
+            nonlocal budget_stop
             is_question = is_ask_user_tool(call.name)
             durable = None
             question = None
@@ -135,36 +146,35 @@ class ToolBatch:
                 if step.status == "completed":
                     assert step.result is not None
                     if question is None:
-                        record_result(call, step.result)
-                    else:
-                        show_question(question)
-                        record_answer_and_update_live_history(step.result)
-                    continue
+                        return step.result
+                    show_question(question)
+                    record_answer_and_update_live_history(step.result)
+                    return None
 
             if question is None:
                 if budget_stop is None:
                     try:
                         budget.start_tool()
                     except RuntimeBudgetExceeded as exc:
-                        if journal is not None:
-                            raise
                         budget_stop = exc
                 if budget_stop is not None:
                     # Pair advertised calls with results in the next request.
-                    if not is_question:
+                    if journal is None and not is_question:
                         refusal = ToolOutcome(str(budget_stop), "refused")
-                        record_result(call, result_message(call, {}, refusal.text, refusal))
-                    continue
+                        return result_message(call, {}, refusal.text, refusal)
+                    return None
 
                 parsed, parse_note = parse_tool_arguments(call.arguments)
                 invocation = ToolInvocation(call, parsed if parsed is not None else {}, parse_note, parsed is None, durable)
                 await report_call(invocation)
                 try:
-                    outcome = await execute(invocation)
+                    if admit_read is not None:
+                        await admit_read()
+                    outcome = await execute(invocation, admit_read is not None)
                 except RuntimeBudgetExceeded as exc:
+                    budget_stop = exc
                     if journal is not None:
                         raise
-                    budget_stop = exc
                     outcome = ToolOutcome(str(exc), "timeout" if exc.limit == "max_wall_time" else "refused")
 
                 if is_question and not outcome.is_error:
@@ -191,7 +201,7 @@ class ToolBatch:
                     journal.finish_step(step, answer_message)
                 record_answer_and_update_live_history(answer_message)
                 await report_answer(answer_message)
-                continue
+                return None
 
             output = outcome.text
             if (
@@ -206,9 +216,87 @@ class ToolBatch:
                     error=(outcome.hook_error or outcome.text) if outcome.is_error else None,
                 )
             await report_result(invocation, result, outcome)
-            if not is_question or budget_stop is None:
-                record_result(call, result)
+            return result if not is_question or budget_stop is None else None
 
+        def read_candidate(index: int) -> bool:
+            call, step = self._calls[index]
+            return (
+                (step is None or (
+                    step.status != "completed" and step.question is None and step.child_run_id is None
+                ))
+                and parallel_read(call.name)
+            )
+
+        async def run_reads(start_index: int) -> int:
+            pending: list[asyncio.Task[Message | None]] = []
+
+            async def run_read(
+                call: ModelToolCall,
+                step: StepState | None,
+                admitted: asyncio.Future[bool],
+                earlier: tuple[asyncio.Task[Message | None], ...],
+            ) -> Message | None:
+                async def recheck_parallel_eligibility() -> None:
+                    if admitted.cancelled():
+                        raise asyncio.CancelledError
+                    safe = parallel_read(call.name)
+                    admitted.set_result(safe)
+                    if not safe:
+                        await asyncio.gather(*earlier)
+                        if budget_stop is not None:
+                            raise budget_stop
+
+                try:
+                    return await run_slot(call, step, recheck_parallel_eligibility)
+                finally:
+                    if not admitted.done():
+                        admitted.set_result(False)
+
+            try:
+                end = min(start_index + _MAX_PARALLEL_READS, len(self._calls))
+                for index in range(start_index, end):
+                    if budget_stop is not None or not read_candidate(index):
+                        break
+                    call, step = self._calls[index]
+                    admitted = asyncio.get_running_loop().create_future()
+                    pending.append(asyncio.create_task(run_read(call, step, admitted, tuple(pending))))
+                    if not await admitted:
+                        break
+                results = await asyncio.gather(*pending)
+            except BaseException:
+                for task in pending:
+                    task.cancel()
+                cleanup = asyncio.gather(*pending, return_exceptions=True)
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        pass
+                raise
+
+            for index, result in enumerate(results, start=start_index):
+                if result is not None:
+                    record_result(self._calls[index][0], result)
+            return start_index + len(results)
+
+        index = 0
+        while index < len(self._calls) and (budget_stop is None or journal is None):
+            if (
+                budget_stop is None
+                and index + 1 < len(self._calls)
+                and read_candidate(index)
+                and read_candidate(index + 1)
+            ):
+                index = await run_read_group(lambda: run_reads(index))
+            else:
+                call, step = self._calls[index]
+                result = await run_slot(call, step)
+                if result is not None:
+                    record_result(call, result)
+                index += 1
+
+        if journal is not None and budget_stop is not None:
+            raise budget_stop
         assistant.pop("tool_calls", None)
         if model_calls:
             assistant["tool_calls"] = model_calls
