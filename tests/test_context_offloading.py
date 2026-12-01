@@ -80,6 +80,9 @@ async def test_real_bash_artifact_survives_compaction_and_sdk_reopen(tmp_path):
     assert visible["tool_status"] == "success"
     persisted, = tool_messages(bot.messages)
     assert persisted["tool_artifact_id"] == artifact_id
+    assert [message["role"] for message in bot._session_manager.load_transcript(session_id)] == [
+        "user", "assistant", "tool", "assistant",
+    ]
 
     finish = _response(content="Summary completed.")
     finish.usage = SimpleNamespace(prompt_tokens=80_001, completion_tokens=1, total_tokens=80_002)

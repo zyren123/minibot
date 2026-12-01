@@ -9,7 +9,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.types import Receive, Scope, Send
@@ -19,7 +19,7 @@ from ..core.run_store import DurableRunError
 from ..memory.remote_novelmemo import RemoteNovelMemoUnavailable
 from ..memory.source import MemoryWorkspaceChanged
 from ..memory.workspace import MemoryRevisionConflict
-from ..trace_view import TraceSession
+from ..trace_view import TraceCompactionSamples, TraceSession, compaction_samples
 from ._streamed_turn import StreamedTurn, TurnSource
 from .manager import AgentManager
 from .models import (
@@ -499,17 +499,27 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
         session_id = manager.sessions_for(bot_id).create()
         return {"session_id": session_id}
 
+    def _session_page(bot_id: str, session_id: str, limit: int | None, before: str | None) -> dict[str, Any]:
+        try:
+            return manager.session_message_page(bot_id, session_id, limit=limit, before=before)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Session not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/sessions/{session_id}", response_model=SessionMessagesResponse)
-    async def get_session(session_id: str) -> dict[str, Any]:
-        if not manager.sessions_for("default").exists(session_id):
-            raise HTTPException(status_code=404, detail="Session not found")
-        return {"session_id": session_id, "messages": manager.session_messages("default", session_id)}
+    async def get_session(
+        session_id: str, limit: int | None = Query(default=None, ge=1, le=100),
+        before: str | None = Query(default=None, max_length=64),
+    ) -> dict[str, Any]:
+        return _session_page("default", session_id, limit, before)
 
     @app.get("/api/bots/{bot_id}/sessions/{session_id}", response_model=SessionMessagesResponse)
-    async def get_bot_session(bot_id: str, session_id: str) -> dict[str, Any]:
-        if not manager.sessions_for(bot_id).exists(session_id):
-            raise HTTPException(status_code=404, detail="Session not found")
-        return {"session_id": session_id, "messages": manager.session_messages(bot_id, session_id)}
+    async def get_bot_session(
+        bot_id: str, session_id: str, limit: int | None = Query(default=None, ge=1, le=100),
+        before: str | None = Query(default=None, max_length=64),
+    ) -> dict[str, Any]:
+        return _session_page(bot_id, session_id, limit, before)
 
     @app.get("/api/bots/{bot_id}/sessions/{session_id}/trace", response_model=TraceSession)
     def get_bot_session_trace(bot_id: str, session_id: str, response: Response) -> TraceSession:
@@ -518,6 +528,15 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
             return manager.session_trace(bot_id, session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Session not found") from exc
+
+    @app.get("/api/bots/{bot_id}/sessions/{session_id}/compaction-samples", response_model=TraceCompactionSamples)
+    def get_bot_session_compaction_samples(bot_id: str, session_id: str, response: Response) -> TraceCompactionSamples:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            trace = manager.session_trace(bot_id, session_id, include_unowned=False)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Session not found") from exc
+        return compaction_samples(trace)
 
     @app.get("/api/bots/{bot_id}/sessions/{session_id}/runs")
     def list_session_runs(bot_id: str, session_id: str, response: Response) -> list[dict[str, Any]]:

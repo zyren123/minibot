@@ -491,7 +491,7 @@ async def test_minibot_stream_pause_question_preserves_usage_metadata(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_minibot_stream_pause_question_preserves_compacted_context_usage(tmp_path):
+async def test_minibot_stream_pauses_question_before_compacting_its_unfinished_turn(tmp_path):
     sessions_dir = tmp_path / "sessions"
     cfg = Config(
         workdir=tmp_path,
@@ -509,6 +509,10 @@ async def test_minibot_stream_pause_question_preserves_compacted_context_usage(t
         session=SessionConfig(enabled=True, sessions_dir=str(sessions_dir)),
     )
     bot = Minibot(config=cfg, session_id="sess-question-context")
+    sessions = SessionManager(sessions_dir)
+    sessions.append_message(bot.session_id, {"role": "user", "message_id": "old-user", "content": "Earlier context"})
+    sessions.append_message(bot.session_id, {"role": "assistant", "message_id": "old-answer", "content": "Earlier reply"})
+    bot.set_session(bot.session_id)
 
     class FakeClient:
         model = "test-model"
@@ -559,16 +563,18 @@ async def test_minibot_stream_pause_question_preserves_compacted_context_usage(t
     ]
 
     question_event = next(event for event in events if event.get("type") == "ask_user_question")
-    assert question_event["context_compacted"] is True
-    assert question_event["context_usage"]["total_tokens"] > 0
+    assert question_event["prompt"] == "Which task should I handle first?"
+    assert bot.agent.client.calls == 1
+    assert not any(event["type"] == "context_compaction" for event in events)
 
-    loaded = SessionManager(sessions_dir).load("sess-question-context")
+    loaded = sessions.load("sess-question-context")
+    assert loaded[0]["content"] == "Earlier context"
     assistant_question = next(
         message
         for message in loaded
         if message.get("role") == "assistant" and message.get("question_id") == "ask-call-context"
     )
-    assert assistant_question["context_usage"]["total_tokens"] > 0
+    assert assistant_question["usage"]["total_tokens"] == 16012
 
 
 @pytest.mark.asyncio

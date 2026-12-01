@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from .compaction import model_history
 from .messages import normalize_session_message
 
 PREVIEW_MAX_LEN = 60
@@ -78,10 +79,7 @@ class SessionStore:
         path = self._find_path(session_id)
         if path is None:
             path = self.create(session_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as f:
-            for message in messages:
-                f.write(json.dumps(message, ensure_ascii=False) + "\n")
+        self._write_jsonl_atomic(path, messages)
 
     def project_durable_messages(self, session_id: str, messages: list[dict]) -> None:
         """Publish a journal snapshot idempotently while the run owns the session."""
@@ -102,23 +100,24 @@ class SessionStore:
             elif message.get("interaction_type") == "askuserquestion":
                 index = positions[message_id]
                 previous[index] = {**previous[index], **message}
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
-        ) as tmp:
-            temp_path = Path(tmp.name)
-            try:
-                for message in previous:
+        self._write_jsonl_atomic(path, previous)
+
+    @staticmethod
+    def _write_jsonl_atomic(path: Path, messages: list[dict]) -> None:
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
+            ) as tmp:
+                temp_path = Path(tmp.name)
+                for message in messages:
                     tmp.write(json.dumps(message, ensure_ascii=False) + "\n")
                 tmp.flush()
                 os.fsync(tmp.fileno())
-            except BaseException:
-                tmp.close()
-                temp_path.unlink(missing_ok=True)
-                raise
-        try:
             temp_path.replace(path)
         finally:
-            temp_path.unlink(missing_ok=True)
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
     def update_message(
         self,
@@ -170,24 +169,16 @@ class SessionStore:
         path.unlink()
         return True
 
-    def load(self, session_id: str) -> list[dict]:
-        """Load conversation history from JSONL, starting from the last compaction point."""
+    def load_transcript(self, session_id: str) -> list[dict]:
+        """Load all persisted messages in chronological order."""
         path = self._find_path(session_id)
         if path is None:
             return []
-        
-        messages = self._read_jsonl(path)
-        
-        # Find the last compaction message if any
-        compaction_index = -1
-        for i, msg in enumerate(messages):
-            if msg.get("is_compaction"):
-                compaction_index = i
-                
-        if compaction_index >= 0:
-            return [normalize_session_message(message) for message in messages[compaction_index:]]
-            
-        return [normalize_session_message(message) for message in messages]
+        return [normalize_session_message(message) for message in self._read_jsonl(path)]
+
+    def load(self, session_id: str) -> list[dict]:
+        """Load the model's history rather than the displayed transcript."""
+        return model_history(self.load_transcript(session_id))
 
     @staticmethod
     def _read_jsonl(path: Path) -> list[dict]:

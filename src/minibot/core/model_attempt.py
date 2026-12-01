@@ -24,9 +24,13 @@ class ModelAttempt:
     async def dispatch(
         self,
         send: Callable[..., Awaitable[_Response]],
+        *,
+        on_dispatch: Callable[[list[dict]], None] | None = None,
         **options: Any,
     ) -> _Response:
         async with self._budget.time_limit():
+            if on_dispatch is not None:
+                on_dispatch(self._messages)
             return await send(
                 messages=self._messages,
                 system=self._system,

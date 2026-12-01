@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -24,6 +24,13 @@ RunStatus = Literal[
     "completed", "failed", "interrupted", "waiting_for_user", "budget_exceeded", "context_window_exceeded",
 ]
 SubagentStatus = Literal["completed", "failed", "interrupted", "budget_exceeded", "context_window_exceeded"]
+CompactionStatus = Literal["completed", "failed", "skipped"]
+CompactionTrigger = Literal["usage", "estimate"]
+
+_CHECKPOINT_FIELDS = (
+    "version", "covered_through_message_id", "first_retained_message_id", "after_message_id",
+    "trigger", "tokens_before", "tokens_after",
+)
 
 
 @dataclass(frozen=True)
@@ -171,6 +178,25 @@ class RunTrace:
             "model_end", invocation_id=attempt.id, status=status,
             duration_ms=(time.monotonic() - attempt.started) * 1000,
         )
+
+    def record_model_context(
+        self, attempt: _ModelAttempt, compaction_id: str, message_ids: Sequence[str],
+    ) -> None:
+        self._write(
+            "model_context", invocation_id=attempt.id, compaction_id=compaction_id,
+            input_message_ids=list(message_ids),
+        )
+
+    def record_compaction(
+        self, compaction_id: str | None, *, status: CompactionStatus, trigger: CompactionTrigger,
+        checkpoint: Mapping[str, object] | None = None,
+    ) -> None:
+        fields: dict[str, Any] = {"status": status, "trigger": trigger}
+        if compaction_id is not None:
+            fields["compaction_id"] = compaction_id
+        if checkpoint is not None:
+            fields["checkpoint"] = {key: checkpoint[key] for key in _CHECKPOINT_FIELDS if key in checkpoint}
+        self._write("context_compaction", **fields)
 
     def _disable(self) -> None:
         logging.getLogger(__name__).warning("Execution trace unavailable; recording disabled for this run.")

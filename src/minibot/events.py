@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Literal, NotRequired, Protocol, TypedDict
 
+from .session.compaction import CompactionCheckpoint
 from .tools.result import ToolStatus
 
 
@@ -26,6 +27,7 @@ EventType = Literal[
     "tool_result",
     "tool_approval_request",
     "tool_approval_resolved",
+    "context_compaction",
     "system",
 ]
 
@@ -48,6 +50,7 @@ class StreamEvent(TypedDict, total=False):
     usage: dict[str, int]
     context_usage: dict[str, int]
     context_compacted: bool
+    compaction: CompactionCheckpoint
     todo: dict[str, Any]
 
     # Ask-user interactions

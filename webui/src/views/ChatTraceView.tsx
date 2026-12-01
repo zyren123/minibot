@@ -33,6 +33,9 @@ const eventLabels = new Map([
   ["Call tools", "chat.trace.callTools"], ["Generate reply", "chat.trace.generateReply"],
   ["Artifact created", "chat.trace.artifactCreated"], ["Artifact search", "chat.trace.artifactSearch"],
   ["Artifact read", "chat.trace.artifactRead"],
+  ["Context compacted", "chat.compaction.title"],
+  ["Context compaction failed", "chat.compaction.failed"],
+  ["Context compaction skipped", "chat.compaction.skipped"],
 ]);
 
 const fieldLabels = new Map([
@@ -99,15 +102,20 @@ function keyFor(selection: Selection) {
 
 const LIVE_REFRESH_MS = 1500;
 
+type CompactionLinks = { visibleIds: ReadonlySet<string>; reveal: (id: string) => void };
+
 interface TraceViewProps {
   botId: string;
   sessionId: string;
   sessionTitle: string;
   streaming: boolean;
+  compactionLinks?: CompactionLinks;
   tooltipContainer?: HTMLElement | null;
 }
 
-export default function ChatTraceView({ botId, sessionId, sessionTitle, streaming, tooltipContainer }: TraceViewProps) {
+export default function ChatTraceView({
+  botId, sessionId, sessionTitle, streaming, compactionLinks, tooltipContainer,
+}: TraceViewProps) {
   const { t } = useI18n();
   const [snapshot, setSnapshot] = useState<Snapshot>({ state: "loading" });
   const [retries, setRetries] = useState(0);
@@ -160,6 +168,7 @@ export default function ChatTraceView({ botId, sessionId, sessionTitle, streamin
       sessionTitle={sessionTitle}
       onRefresh={retry}
       refreshingFailed={snapshot.refreshingFailed}
+      compactionLinks={compactionLinks}
       tooltipContainer={tooltipContainer}
     />
   );
@@ -170,10 +179,13 @@ interface TimelineProps {
   sessionTitle: string;
   onRefresh: () => void;
   refreshingFailed: boolean;
+  compactionLinks?: CompactionLinks;
   tooltipContainer?: HTMLElement | null;
 }
 
-function TraceTimeline({ trace, sessionTitle, onRefresh, refreshingFailed, tooltipContainer }: TimelineProps) {
+function TraceTimeline({
+  trace, sessionTitle, onRefresh, refreshingFailed, compactionLinks, tooltipContainer,
+}: TimelineProps) {
   const { t } = useI18n();
   const [layout, setLayout] = useState<Layout>("waterfall");
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
@@ -218,7 +230,13 @@ function TraceTimeline({ trace, sessionTitle, onRefresh, refreshingFailed, toolt
   return (
     <div className="chat-trace" ref={view}>
       {showingDetail && run ? (
-        <TraceDetails run={run} event={event} onBack={() => setSelection(null)} tooltipContainer={tooltipContainer} />
+        <TraceDetails
+          run={run}
+          event={event}
+          onBack={() => setSelection(null)}
+          compactionLinks={compactionLinks}
+          tooltipContainer={tooltipContainer}
+        />
       ) : (
         <>
           <div className="trace-toolbar">
@@ -460,13 +478,20 @@ function fieldBody(value: TraceValue) {
 }
 
 function TraceDetails({
-  run, event, onBack, tooltipContainer,
-}: { run: TraceRun; event: TraceEvent | null | undefined; onBack: () => void; tooltipContainer?: HTMLElement | null }) {
+  run, event, onBack, compactionLinks, tooltipContainer,
+}: {
+  run: TraceRun;
+  event: TraceEvent | null | undefined;
+  onBack: () => void;
+  compactionLinks?: CompactionLinks;
+  tooltipContainer?: HTMLElement | null;
+}) {
   const { t } = useI18n();
   const titleId = useId();
   const duration = event ? event.duration_ms : run.duration_ms;
   const status = statusName(event ? event.status : run.status, !!event?.is_error, t);
   const fields = event?.fields ?? [];
+  const compactionId = event?.evidence.compaction_id;
   const evidence = event?.evidence ?? {
     run_id: run.id,
     parent_run_id: run.parent_run_id,
@@ -502,6 +527,11 @@ function TraceDetails({
           <pre>{fieldBody(field.value)}</pre>
         </section>
       ))}
+      {typeof compactionId === "string" && compactionLinks?.visibleIds.has(compactionId) ? (
+        <button type="button" className="chat-button chat-button-quiet" onClick={() => compactionLinks.reveal(compactionId)}>
+          {t("chat.compaction.reveal")}
+        </button>
+      ) : null}
       <details className="trace-evidence">
         <summary>{t("chat.trace.source")}</summary>
         {fields.length > 0 ? (

@@ -40,6 +40,7 @@ import type {
   UpdateMCPServerRequest,
   UpdateMemoryWorkspaceDocument,
 } from "./types";
+import { parseContextCompactionEvent } from "./contextCompaction";
 import { parseToolApprovalEvent } from "./toolApprovals";
 
 export async function apiGet<T>(path: string): Promise<T> {
@@ -391,10 +392,13 @@ export async function deleteSession(botId: string, sessionId: string): Promise<{
 export async function loadSession(
   botId: string,
   sessionId: string,
+  page?: { limit: number; before?: string },
 ): Promise<SessionData> {
-  return apiGet<SessionData>(
-    `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}`,
-  );
+  const route = `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}`;
+  if (!page) return apiGet<SessionData>(route);
+  const query = new URLSearchParams({ limit: String(page.limit) });
+  if (page.before !== undefined) query.set("before", page.before);
+  return apiGet<SessionData>(`${route}?${query}`);
 }
 
 export async function getPendingQuestion(botId: string, sessionId: string): Promise<PendingQuestion | null> {
@@ -506,9 +510,9 @@ async function* streamResponse(resp: Response): AsyncGenerator<StreamEvent> {
       if (!data) continue;
       try {
         const payload: unknown = JSON.parse(data);
-        const approval = parseToolApprovalEvent(payload);
-        if (approval === "invalid") continue;
-        yield approval ?? (payload as ChatStreamEvent);
+        const specialized = parseToolApprovalEvent(payload) ?? parseContextCompactionEvent(payload);
+        if (specialized === "invalid") continue;
+        yield specialized ?? (payload as ChatStreamEvent);
       } catch {
         yield { type: "system", message: "Failed to parse stream event.", data: { raw: data } };
       }

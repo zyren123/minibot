@@ -41,10 +41,11 @@ import ChatTraceView from "./ChatTraceView";
 import { CodingChanges, VerifyToolEffect } from "./CodingRunView";
 import { GenerationIndicator } from "./GenerationIndicator";
 import { ToolApprovalCard } from "./ToolApprovalCard";
-import { countHiddenTurnsBeforeIndex } from "./chatHistoryWindow";
+import { countHiddenTurnsBeforeIndex, startsUserTurn } from "./chatHistoryWindow";
 import {
   ChatSessionState,
   contextSnapshotFromMessages,
+  editableAssistantMessageIds,
   type ChatBot,
   type ChatRun,
   type ChatSelection,
@@ -53,6 +54,7 @@ import {
 import { buildToolRenderState, type ToolInvocationView } from "./chatToolState";
 
 const DESKTOP_CHAT = "(min-width: 1024px)";
+const HISTORY_PAGE_TURNS = 20;
 const STARTER_PROMPTS = [
   { key: "explore", icon: FolderSearch },
   { key: "diagnose", icon: FlaskConical },
@@ -140,6 +142,32 @@ function markdownWideTableStyle(columnCount: number): CSSProperties | undefined 
   } as CSSProperties;
 }
 
+function ChatMarkdown({ content }: { content: string }) {
+  return (
+    <div className="markdown-content">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          table({ node, ...props }) {
+            const columnCount = getMarkdownTableColumnCount(node);
+            return (
+              <div
+                className="markdown-table-wrap"
+                data-wide={columnCount >= 4 ? "true" : undefined}
+                style={markdownWideTableStyle(columnCount)}
+              >
+                <table {...props} />
+              </div>
+            );
+          },
+        }}
+      >
+        {content}
+      </ReactMarkdown>
+    </div>
+  );
+}
+
 const chatGlyphs = {
   write: SquarePen,
   down: ChevronDown,
@@ -201,7 +229,7 @@ export default function ChatView(props: { botId: string; botName?: string }) {
   const [runRefresh, setRunRefresh] = useState(0);
   const {
     selection, sessions, messages, visibleHistoryStartIndex, contextBySession, activeRun, status,
-    pendingQuestion, todoSnapshot, toolApprovals: visibleToolApprovals, toolApprovalNotice,
+    olderHistory, loadingOlderHistory, pendingQuestion, todoSnapshot, toolApprovals: visibleToolApprovals, toolApprovalNotice,
   } = useSyncExternalStore(chat.subscribe, chat.getSnapshot);
   const { sessionId } = selection;
   const sessionRuns = runList?.selection === selection ? runList.runs : [];
@@ -230,6 +258,9 @@ export default function ChatView(props: { botId: string; botName?: string }) {
   const [pendingCustomOpen, setPendingCustomOpen] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const prependScroll = useRef<{ selection: ChatSelection; height: number; top: number } | null>(null);
+  const scrollSelection = useRef(selection);
+  const followLatest = useRef(true);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const composerHintId = useId();
   const mobileSessionsDialog = useRef<HTMLDialogElement | null>(null);
@@ -296,15 +327,17 @@ export default function ChatView(props: { botId: string; botName?: string }) {
             ? "chat.context.stable"
             : "chat.context.empty";
 
+  const editableAssistantIds = useMemo(() => editableAssistantMessageIds(messages), [messages]);
   const latestRegeneratableAssistantId = useMemo(() => {
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const message = messages[index];
+      if (startsUserTurn(message)) break;
       if (message.role !== "assistant") continue;
       if (!message.message_id || !message.parent_user_message_id) continue;
-      return message.message_id;
+      return editableAssistantIds.has(message.message_id) ? message.message_id : null;
     }
     return null;
-  }, [messages]);
+  }, [editableAssistantIds, messages]);
 
   const toolRenderState = useMemo(() => buildToolRenderState(messages), [messages]);
   const activityInvocations = useMemo(() => {
@@ -313,7 +346,7 @@ export default function ChatView(props: { botId: string; botName?: string }) {
       return orphan ? [orphan] : toolRenderState.assistantInvocationsByIndex.get(activityMessageIndex) ?? [];
     }
     let latestUser = messages.length - 1;
-    while (latestUser >= 0 && messages[latestUser].role !== "user") latestUser -= 1;
+    while (latestUser >= 0 && !startsUserTurn(messages[latestUser])) latestUser -= 1;
     const result: ToolInvocationView[] = [];
     for (let index = latestUser + 1; index < messages.length; index += 1) {
       const assistantTools = toolRenderState.assistantInvocationsByIndex.get(index);
@@ -335,6 +368,24 @@ export default function ChatView(props: { botId: string; botName?: string }) {
       })),
     [messages, visibleHistoryStartIndex],
   );
+
+  const visibleCompactionIds = useMemo(() => new Set(visibleMessageEntries.flatMap(({ message }) =>
+    message.is_compaction && message.message_id ? [message.message_id] : [],
+  )), [visibleMessageEntries]);
+
+  function revealCompaction(messageId: string) {
+    const markers = scrollRef.current?.querySelectorAll<HTMLDetailsElement>("details[data-compaction-id]");
+    if (!markers) return;
+    const marker = Array.from(markers).find((item) => item.dataset.compactionId === messageId);
+    if (!marker) return;
+    marker.open = true;
+    setMobileInspectorOpen(false);
+    requestAnimationFrame(() => {
+      if (!marker.isConnected || !chat.ownsSelection(selection)) return;
+      marker.scrollIntoView({ block: "center" });
+      marker.querySelector("summary")?.focus({ preventScroll: true });
+    });
+  }
 
   const streaming = Boolean(activeRun);
   const submittingAnswer = activeRun?.token.kind === "answer";
@@ -383,14 +434,44 @@ export default function ChatView(props: { botId: string; botName?: string }) {
     const id = target.sessionId;
     try {
       const [saved, question] = await Promise.all([
-        loadSession(target.bot.id, id),
+        loadSession(target.bot.id, id, { limit: HISTORY_PAGE_TURNS }),
         getPendingQuestion(target.bot.id, id),
       ]);
-      if (chat.acceptSaved(ticket, saved.messages, question)) resetMessagePresentation();
+      if (chat.acceptSaved(ticket, saved.messages, question, saved.next_before)) resetMessagePresentation();
     } catch (err) {
       if (chat.ownsLoad(ticket)) throw err;
     }
   }, [chat, resetMessagePresentation]);
+
+  function rememberScrollForPrepend() {
+    const scroll = scrollRef.current;
+    if (scroll) prependScroll.current = { selection, height: scroll.scrollHeight, top: scroll.scrollTop };
+  }
+
+  async function onShowOlderMessages() {
+    if (!selection.sessionId) return;
+    if (!olderHistory) {
+      rememberScrollForPrepend();
+      chat.showOlderMessages();
+      return;
+    }
+    const ticket = chat.beginOlderLoad(selection);
+    if (!ticket) return;
+    try {
+      const saved = await loadSession(selection.bot.id, selection.sessionId, {
+        limit: HISTORY_PAGE_TURNS, before: ticket.before,
+      });
+      if (!chat.ownsOlderLoad(ticket)) return;
+      const before = chat.getSnapshot().messages;
+      rememberScrollForPrepend();
+      chat.acceptOlder(ticket, saved.messages, saved.next_before ?? null);
+      const added = chat.getSnapshot().messages.length - before.length;
+      if (added > 0) setActivityMessageIndex((index) => index === null ? null : index + added);
+      else prependScroll.current = null;
+    } catch (err) {
+      if (chat.finishOlderLoad(ticket)) chat.reportStatus(errorMessage(err));
+    }
+  }
 
   async function startNewSession() {
     const bot = selection.bot;
@@ -456,11 +537,22 @@ export default function ChatView(props: { botId: string; botName?: string }) {
     setPendingCustomOpen(false);
   }, [selection, pendingQuestionId]);
 
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-  }, [messages, streaming, isGenerating]);
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current;
+    if (!scroll) return;
+    if (scrollSelection.current !== selection) {
+      scrollSelection.current = selection;
+      followLatest.current = true;
+    }
+    const prepend = prependScroll.current;
+    prependScroll.current = null;
+    if (prepend?.selection === selection) {
+      scroll.scrollTop = prepend.top + scroll.scrollHeight - prepend.height;
+      followLatest.current = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24;
+      return;
+    }
+    if (followLatest.current) scroll.scrollTop = scroll.scrollHeight;
+  }, [messages, streaming, isGenerating, selection, visibleHistoryStartIndex]);
 
   useEffect(() => {
     const dialog = mobileSessionsDialog.current;
@@ -624,6 +716,7 @@ export default function ChatView(props: { botId: string; botName?: string }) {
     if (!nextPrompt || chatBlocked) return;
     const run = chat.beginSend(selection.bot);
     if (!run) return;
+    followLatest.current = true;
     setActivityMessageIndex(null);
     try {
       if (!chat.getSnapshot().selection.sessionId) {
@@ -748,6 +841,7 @@ export default function ChatView(props: { botId: string; botName?: string }) {
   async function onRegenerateMessage(messageId: string) {
     const run = chat.beginRegenerate(selection.bot, messageId);
     if (!run) return;
+    followLatest.current = true;
     resetMessagePresentation();
     chat.reportStatus(t("chat.status.regeneratingReply"));
     try {
@@ -1124,6 +1218,7 @@ export default function ChatView(props: { botId: string; botName?: string }) {
               sessionId={sessionId}
               sessionTitle={sessionTitle}
               streaming={streaming}
+              compactionLinks={{ visibleIds: visibleCompactionIds, reveal: revealCompaction }}
               tooltipContainer={mobileInspectorDialog.current}
             />
           ) : <p className="chat-inspector-empty">{t("chat.trace.noSession")}</p>
@@ -1233,21 +1328,57 @@ export default function ChatView(props: { botId: string; botName?: string }) {
           {status ? <p className="chat-notice" role="status">{status}</p> : null}
         </header>
 
-        <div ref={scrollRef} className="chat-scroll min-h-0 flex-1 overflow-auto">
+        <div
+          ref={scrollRef}
+          className="chat-scroll min-h-0 flex-1 overflow-auto"
+          onScroll={(event) => {
+            const scroll = event.currentTarget;
+            followLatest.current = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24;
+          }}
+        >
           <div className={classNames("chat-column chat-transcript", messages.length === 0 && "chat-transcript-empty")}>
-            {hiddenHistoryTurnCount > 0 ? (
+            {olderHistory?.before || hiddenHistoryTurnCount > 0 ? (
               <div className="flex justify-center">
                 <button
                   type="button"
                   className="chat-button chat-button-quiet"
-                  onClick={() => chat.showOlderMessages()}
+                  disabled={loadingOlderHistory}
+                  onClick={() => void onShowOlderMessages()}
                 >
-                  {t("chat.history.loadOlder", { count: hiddenHistoryTurnCount })}
+                  {loadingOlderHistory ? t("common.loading")
+                    : olderHistory ? t("chat.history.loadOlderPage")
+                    : t("chat.history.loadOlder", { count: hiddenHistoryTurnCount })}
                 </button>
               </div>
             ) : null}
 
             {visibleMessageEntries.map(({ message, index: messageIndex }) => {
+              if (message.is_compaction) {
+                const summary = message.content.replace(/^\*\*\[SYSTEM: Context Compacted\]\*\*\s*/, "");
+                const compaction = message.compaction;
+                return (
+                  <details
+                    className="chat-compaction"
+                    key={message.message_id ?? `compaction-${messageIndex}`}
+                    data-compaction-id={message.message_id ?? undefined}
+                  >
+                    <summary className="chat-compaction-heading">
+                      <span>{t("chat.compaction.title")}</span>
+                      {compaction ? (
+                        <span className="chat-compaction-tokens">
+                          {t("chat.compaction.tokens", {
+                            before: compaction.tokens_before.toLocaleString(sessionLocale),
+                            after: compaction.tokens_after.toLocaleString(sessionLocale),
+                          })}
+                        </span>
+                      ) : null}
+                      <ChatGlyph name="down" />
+                    </summary>
+                    <div className="chat-compaction-summary"><ChatMarkdown content={summary} /></div>
+                  </details>
+                );
+              }
+
               if (message.role === "assistant") {
                 const assistantInvocations = toolRenderState.assistantInvocationsByIndex.get(messageIndex) ?? [];
                 const usage = usageParts(message.usage);
@@ -1267,7 +1398,7 @@ export default function ChatView(props: { botId: string; botName?: string }) {
                 const canRegenerate = Boolean(
                   messageId && latestRegeneratableAssistantId === messageId && !chatBusy,
                 );
-                const canDelete = Boolean(messageId && !chatBusy);
+                const canDelete = Boolean(messageId && editableAssistantIds.has(messageId) && !chatBusy);
                 const reasoningOpen = Boolean(messageId && reasoningOpenById[messageId]);
                 const assistantText = message.content?.trim() ?? "";
                 const interruptedAssistant = message.completion_state === "interrupted";
@@ -1281,11 +1412,6 @@ export default function ChatView(props: { botId: string; botName?: string }) {
                       {showAssistantCard ? (
                         <div className="chat-assistant-copy">
                           <div className="chat-message-author">{t("app.brand")}</div>
-                          {message.is_compaction ? (
-                            <div className="chat-message-note">
-                              {t("chat.context.compacted")}
-                            </div>
-                          ) : null}
                           {interruptedAssistant ? (
                             <div className="chat-message-note chat-notice-warning">
                               {t("chat.message.interrupted")}
@@ -1310,30 +1436,7 @@ export default function ChatView(props: { botId: string; botName?: string }) {
                             </div>
                           ) : null}
 
-                          {assistantText ? (
-                            <div className="markdown-content">
-                              <ReactMarkdown
-                                remarkPlugins={[remarkGfm]}
-                                components={{
-                                  table({ node, ...props }) {
-                                    const columnCount = getMarkdownTableColumnCount(node);
-                                    const isWideTable = columnCount >= 4;
-                                    return (
-                                      <div
-                                        className="markdown-table-wrap"
-                                        data-wide={isWideTable ? "true" : undefined}
-                                        style={markdownWideTableStyle(columnCount)}
-                                      >
-                                        <table {...props} />
-                                      </div>
-                                    );
-                                  },
-                                }}
-                              >
-                                {message.content}
-                              </ReactMarkdown>
-                            </div>
-                          ) : null}
+                          {assistantText ? <ChatMarkdown content={message.content} /> : null}
 
                           <div className="chat-message-actions">
                             {assistantText || canRegenerate || canDelete ? (

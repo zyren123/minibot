@@ -199,3 +199,113 @@ async def test_trace_retains_exact_question_and_linked_resume(trace_server, monk
         assert resumed["parent_run_id"] == first["id"]
         assert resumed["status"] == "completed" and resumed["title"] == response
         assert _fields(resumed["events"][0]) == {"Message": response}
+
+
+@pytest.mark.asyncio
+async def test_trace_samples_start_at_the_first_dispatched_checkpoint_request(trace_server, monkeypatch):
+    manager, transport = trace_server
+    bot_id = (await manager.create_bot(name="Trace"))["bot_id"]
+    sessions = manager.sessions_for(bot_id)
+    session_id = sessions.create()
+    sessions.append_message(session_id, {
+        "role": "user", "content": "核对长会话", "message_id": "initial-user",
+    })
+    trace_dir = Path(manager._base_config.trace_dir)
+    checkpoint = {
+        "version": 1,
+        "covered_through_message_id": "initial-user",
+        "first_retained_message_id": None,
+        "after_message_id": "initial-reply",
+        "trigger": "usage",
+        "tokens_before": 800,
+        "tokens_after": 200,
+        "summary": "trace-must-not-copy-summary-payload",
+    }
+    first = RunTrace(trace_dir, session_id, bot_id=bot_id, user_message_id="initial-user")
+    first.record_compaction("checkpoint-one", status="completed", trigger="usage", checkpoint=checkpoint)
+    rejected = first.start_model("rejected-assistant", "initial-user")
+    first.finish_model(rejected, "context_window_exceeded")
+    dispatched = first.start_model("first-assistant", "initial-user")
+    first.record_model_context(dispatched, "checkpoint-one", ["checkpoint-one", "first-user"])
+    first.finish_model(dispatched, "completed")
+    first.observe({"type": "tool_call", "tool_name": "count_words", "tool_call_id": "count-first"})
+    first.observe({"type": "tool_result", "tool_status": "success"})
+    first.record_compaction("failed-attempt", status="failed", trigger="estimate")
+    first.close("completed")
+
+    unowned = RunTrace(trace_dir, session_id)
+    stray = unowned.start_model("stray-assistant", None)
+    unowned.record_model_context(stray, "unowned-checkpoint", ["unowned-checkpoint"])
+    unowned.finish_model(stray, "completed")
+    unowned.close("completed")
+
+    resumed = RunTrace(trace_dir, session_id, bot_id=bot_id, parent_run_id=first.run_id)
+    continuation = resumed.start_model("resumed-assistant", "resumed-user")
+    resumed.record_model_context(continuation, "checkpoint-one", ["checkpoint-one", "resumed-user"])
+    resumed.finish_model(continuation, "completed")
+    resumed.record_compaction("checkpoint-two", status="completed", trigger="usage", checkpoint=checkpoint)
+    next_request = resumed.start_model("final-assistant", "final-user")
+    resumed.record_model_context(next_request, "checkpoint-two", ["checkpoint-two", "final-user"])
+    resumed.finish_model(next_request, "completed")
+    resumed.observe({"type": "assistant_end", "message_id": "final-assistant"})
+    resumed.record_compaction("skipped-attempt", status="skipped", trigger="estimate")
+    resumed.close("completed")
+
+    original_open = Path.open
+
+    def require_trace_encoding(path, *args, **kwargs):
+        if path.parent == trace_dir and path.suffix == ".jsonl":
+            assert kwargs.get("encoding") == "utf-8"
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", require_trace_encoding)
+    uri = f"/api/bots/{bot_id}/sessions/{session_id}"
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        trace_response = (await client.get(uri + "/trace")).raise_for_status()
+        sample_response = (await client.get(uri + "/compaction-samples")).raise_for_status()
+        assert sample_response.headers["cache-control"] == "no-store"
+        assert (await client.get(f"/api/bots/default/sessions/{session_id}/compaction-samples")).status_code == 404
+        manager._base_config.trace_dir = None
+        assert (await client.get(uri + "/compaction-samples")).raise_for_status().json() == {
+            "session_id": session_id, "samples": [],
+        }
+
+    runs = {run["id"]: run for run in trace_response.json()["runs"]}
+    assert runs[first.run_id]["title"] == "核对长会话"
+    events = {(run["id"], event["id"]): event for run in runs.values() for event in run["events"]}
+    assert "compaction_id" not in events[first.run_id, rejected.id]["evidence"]
+    assert "compaction_id" not in events[unowned.run_id, stray.id]["evidence"]
+    model_span = events[first.run_id, dispatched.id]
+    assert model_span["evidence"]["compaction_id"] == "checkpoint-one"
+    assert model_span["evidence"]["input_message_ids"] == ["checkpoint-one", "first-user"]
+    assert model_span["start_ms"] <= model_span["evidence"]["dispatched_at_ms"]
+    assert model_span["status"] == "completed" and model_span["duration_ms"] >= 0
+    first_checkpoint, = [
+        event for event in runs[first.run_id]["events"] if event["label"] == "Context compacted"
+    ]
+    assert first_checkpoint["evidence"]["checkpoint"] == {
+        key: value for key, value in checkpoint.items() if key != "summary"
+    }
+    assert any(event["label"] == "Context compaction failed" and event["is_error"] for event in events.values())
+    assert any(event["label"] == "Context compaction skipped" and not event["is_error"] for event in events.values())
+    assert "trace-must-not-copy-summary-payload" not in trace_response.text
+    assert "trace-must-not-copy-summary-payload" not in (trace_dir / f"{first.run_id}.jsonl").read_text(encoding="utf-8")
+    assert "核对长会话" not in sample_response.text
+
+    payload = sample_response.json()
+    assert payload["session_id"] == session_id
+    one, two = payload["samples"]
+    assert one["id"] == one["first_model_invocation_id"] == dispatched.id
+    assert one["compaction_id"] == "checkpoint-one"
+    assert one["input_message_ids"] == ["checkpoint-one", "first-user"]
+    assert one["events"][0] == {"run_id": first.run_id, "event_id": dispatched.id}
+    assert {ref["run_id"] for ref in one["events"]} == {first.run_id, resumed.run_id}
+    assert continuation.id in [ref["event_id"] for ref in one["events"]]
+    assert two["id"] == two["first_model_invocation_id"] == next_request.id
+    assert two["compaction_id"] == "checkpoint-two"
+    assert two["input_message_ids"] == ["checkpoint-two", "final-user"]
+    assert two["events"][0] == {"run_id": resumed.run_id, "event_id": next_request.id}
+    refs_one = {(ref["run_id"], ref["event_id"]) for ref in one["events"]}
+    refs_two = {(ref["run_id"], ref["event_id"]) for ref in two["events"]}
+    assert refs_one.isdisjoint(refs_two)
+    assert (first.run_id, rejected.id) not in refs_one | refs_two

@@ -8,7 +8,7 @@ import type {
   ToolApprovalRequestEvent,
   Usage,
 } from "../lib/types";
-import { expandHistoryWindowStart, findHistoryWindowStart } from "./chatHistoryWindow.ts";
+import { expandHistoryWindowStart, findHistoryWindowStart, startsUserTurn } from "./chatHistoryWindow.ts";
 import { normalizeStreamToolCalls } from "./chatToolState.ts";
 
 const HISTORY_TURNS = 24;
@@ -18,6 +18,8 @@ export type ChatSelection = { readonly bot: ChatBot; readonly sessionId: string 
 type SessionListLoad = { readonly bot: ChatBot };
 type SessionCreation = { readonly bot: ChatBot };
 type SavedLoad = { readonly selection: ChatSelection; readonly run?: ChatRun };
+type OlderLoad = { readonly selection: ChatSelection; readonly before: string };
+type OlderHistory = { before: string | null; expanded: boolean };
 
 type SendRun = { readonly kind: "send"; readonly bot: ChatBot };
 type AnswerRun = { readonly kind: "answer"; readonly bot: ChatBot; readonly sessionId: string; readonly questionId: string };
@@ -40,6 +42,8 @@ type ChatSnapshot = {
   sessions: SessionMeta[];
   messages: Message[];
   visibleHistoryStartIndex: number;
+  olderHistory: OlderHistory | null;
+  loadingOlderHistory: boolean;
   contextBySession: Record<string, ContextSnapshot>;
   activeRun: { token: ChatRun; generating: boolean } | null;
   status: string | null;
@@ -54,6 +58,8 @@ function emptySelection(bot: ChatBot, sessionId: string | null) {
     selection: { bot, sessionId },
     messages: [],
     visibleHistoryStartIndex: 0,
+    olderHistory: null,
+    loadingOlderHistory: false,
     pendingQuestion: null,
     todoSnapshot: null,
     toolApprovals: [],
@@ -66,14 +72,14 @@ function findAssistantTurnBounds(messages: Message[], messageId: string) {
   if (assistantIndex < 0) return null;
 
   const assistantMessage = messages[assistantIndex];
-  if (assistantMessage.role !== "assistant") return null;
+  if (assistantMessage.role !== "assistant" || assistantMessage.is_compaction) return null;
 
   let userIndex = -1;
   const parentUserMessageId = assistantMessage.parent_user_message_id?.trim();
   if (parentUserMessageId) {
     for (let index = assistantIndex; index >= 0; index -= 1) {
       const candidate = messages[index];
-      if (candidate.role !== "user") continue;
+      if (!startsUserTurn(candidate)) continue;
       if (candidate.message_id === parentUserMessageId) {
         userIndex = index;
         break;
@@ -83,7 +89,7 @@ function findAssistantTurnBounds(messages: Message[], messageId: string) {
 
   if (userIndex < 0) {
     for (let index = assistantIndex; index >= 0; index -= 1) {
-      if (messages[index].role === "user") {
+      if (startsUserTurn(messages[index])) {
         userIndex = index;
         break;
       }
@@ -94,7 +100,7 @@ function findAssistantTurnBounds(messages: Message[], messageId: string) {
 
   let turnEnd = messages.length;
   for (let index = userIndex + 1; index < messages.length; index += 1) {
-    if (messages[index].role === "user") {
+    if (startsUserTurn(messages[index])) {
       turnEnd = index;
       break;
     }
@@ -102,6 +108,46 @@ function findAssistantTurnBounds(messages: Message[], messageId: string) {
 
   if (assistantIndex >= turnEnd) return null;
   return { userIndex, turnEnd };
+}
+
+export function editableAssistantMessageIds(messages: Message[]): Set<string> {
+  const editable = new Set<string>();
+  const knownUserIds = new Set<string>();
+  const turnUserIds = new Set<string>();
+  let inEditableTurn = false;
+  for (const message of messages) {
+    if (message.is_compaction) {
+      editable.clear();
+      turnUserIds.clear();
+      inEditableTurn = false;
+    } else if (message.role === "user") {
+      if (startsUserTurn(message)) {
+        turnUserIds.clear();
+        inEditableTurn = true;
+      }
+      if (message.message_id) {
+        knownUserIds.add(message.message_id);
+        turnUserIds.add(message.message_id);
+      }
+    } else if (message.role === "assistant" && message.message_id && inEditableTurn &&
+        (!message.parent_user_message_id || !knownUserIds.has(message.parent_user_message_id) ||
+          turnUserIds.has(message.parent_user_message_id))) {
+      editable.add(message.message_id);
+    }
+  }
+  return editable;
+}
+
+function overlappingPageStart(messages: Message[], page: Message[]): number | null {
+  const positions = new Map<string, number>();
+  for (const [index, message] of messages.entries()) {
+    if (message.message_id) positions.set(message.message_id, index);
+  }
+  for (const [offset, message] of page.entries()) {
+    const position = message.message_id ? positions.get(message.message_id) : undefined;
+    if (position !== undefined && position >= offset) return position - offset;
+  }
+  return null;
 }
 
 function cleanPendingChoiceLabel(value: string) {
@@ -218,7 +264,10 @@ function patchAssistant(
   update: (current: Message) => Partial<Message>,
 ): Message[] {
   let index = event.message_id ? messages.findIndex((item) => item.message_id === event.message_id) : -1;
-  if (index < 0 && messages.at(-1)?.role === "assistant") index = messages.length - 1;
+  const last = messages.at(-1);
+  if (index < 0 && last?.role === "assistant" && !last.is_compaction && (!event.message_id || !last.message_id)) {
+    index = messages.length - 1;
+  }
   const current: Message = index < 0 ? { role: "assistant", content: "", reasoning: "" } : messages[index];
   const next = [...messages];
   next[index < 0 ? next.length : index] = {
@@ -238,6 +287,22 @@ function eventContext(usage: Usage | null, contextUsage: Usage | null, compacted
 function projectStreamEvent(snapshot: ChatSnapshot, run: ChatRun, sessionId: string, event: StreamEvent): Partial<ChatSnapshot> | null {
   const { messages, toolApprovals } = snapshot;
   switch (event.type) {
+    case "context_compaction": {
+      if (messages.some((message) => message.message_id === event.message_id)) return null;
+      const marker: Message = {
+        role: "assistant", message_id: event.message_id, content: event.content,
+        is_compaction: true, compaction: event.compaction, context_usage: event.context_usage,
+      };
+      const anchor = messages.findIndex((message) => message.message_id === event.compaction.after_message_id);
+      const insertion = anchor < 0 ? messages.length : anchor + 1;
+      return {
+        messages: [...messages.slice(0, insertion), marker, ...messages.slice(insertion)],
+        contextBySession: {
+          ...snapshot.contextBySession,
+          [sessionId]: { totalTokens: event.compaction.tokens_after, compacted: true },
+        },
+      };
+    }
     case "model_generation_start":
     case "model_generation_end":
       return { activeRun: { token: run, generating: event.type === "model_generation_start" } };
@@ -300,11 +365,14 @@ function projectStreamEvent(snapshot: ChatSnapshot, run: ChatRun, sessionId: str
     case "ask_user_answer_received":
       return {
         pendingQuestion: null,
-        messages: run.kind === "answer" ? messages : [...messages, { role: "user", content: event.answer_text ?? "" }],
+        messages: run.kind === "answer" ? messages : [...messages, {
+          role: "user", content: event.answer_text ?? "", answer_to_question_id: event.question_id,
+        }],
       };
     case "tool_result":
       return { messages: [...messages, {
         role: "tool",
+        message_id: event.message_id,
         content: event.tool_output ?? "",
         tool_call_id: event.tool_call_id,
         tool_name: event.tool_name ?? null,
@@ -332,6 +400,7 @@ function projectStreamEvent(snapshot: ChatSnapshot, run: ChatRun, sessionId: str
 export class ChatSessionState {
   #snapshot: ChatSnapshot;
   #savedLoad: SavedLoad | null = null;
+  #olderLoad: OlderLoad | null = null;
   #listLoad: SessionListLoad | null = null;
   #creation: SessionCreation | null = null;
   #listeners = new Set<() => void>();
@@ -354,6 +423,7 @@ export class ChatSessionState {
   };
 
   #update(changes: Partial<ChatSnapshot>) {
+    if (changes.selection && changes.selection !== this.#snapshot.selection) this.#olderLoad = null;
     this.#snapshot = { ...this.#snapshot, ...changes };
     this.#listeners.forEach((listener) => listener());
   }
@@ -455,18 +525,65 @@ export class ChatSessionState {
     return this.#savedLoad === load && this.ownsSelection(load.selection) && (!load.run || this.ownsRun(load.run));
   }
 
-  acceptSaved(load: SavedLoad | null, messages: Message[], question: PendingQuestion | null): boolean {
+  acceptSaved(
+    load: SavedLoad | null, messages: Message[], question: PendingQuestion | null, nextBefore?: string | null,
+  ): boolean {
     if (!load || !this.ownsLoad(load)) return false;
+    const current = this.#snapshot;
+    let olderHistory: OlderHistory | null = nextBefore === undefined ? null : { before: nextBefore, expanded: false };
+    if (olderHistory && current.olderHistory?.expanded && nextBefore !== null) {
+      const start = overlappingPageStart(current.messages, messages);
+      if (start !== null) {
+        messages = [...current.messages.slice(0, start), ...messages];
+        olderHistory = current.olderHistory;
+      }
+    }
     this.#replaceHistory(messages, {
+      olderHistory,
       pendingQuestion: derivePendingQuestionFromPrompt(question),
       todoSnapshot: null,
     });
     return true;
   }
 
+  beginOlderLoad(selection: ChatSelection): OlderLoad | null {
+    const { olderHistory, loadingOlderHistory } = this.#snapshot;
+    if (!this.ownsSelection(selection) || !olderHistory?.before || loadingOlderHistory) return null;
+    const load = { selection, before: olderHistory.before };
+    this.#olderLoad = load;
+    this.#update({ loadingOlderHistory: true });
+    return load;
+  }
+
+  ownsOlderLoad(load: OlderLoad) {
+    return this.#olderLoad === load && this.ownsSelection(load.selection) &&
+      this.#snapshot.olderHistory?.before === load.before;
+  }
+
+  acceptOlder(load: OlderLoad, messages: Message[], nextBefore: string | null): boolean {
+    if (!this.ownsOlderLoad(load)) return false;
+    const current = this.#snapshot.messages;
+    const knownIds = new Set(current.map((message) => message.message_id));
+    const older = messages.filter((message) => !message.message_id || !knownIds.has(message.message_id));
+    this.#olderLoad = null;
+    this.#update({
+      messages: older.length ? [...older, ...current] : current,
+      olderHistory: { before: nextBefore === load.before ? null : nextBefore, expanded: true },
+      loadingOlderHistory: false,
+    });
+    return true;
+  }
+
+  finishOlderLoad(load: OlderLoad): boolean {
+    if (!this.ownsOlderLoad(load)) return false;
+    this.#olderLoad = null;
+    this.#update({ loadingOlderHistory: false });
+    return true;
+  }
+
   replaceDeletedTurn(selection: ChatSelection, messages: Message[]): boolean {
     if (!this.ownsSelection(selection) || this.#snapshot.activeRun) return false;
-    this.#replaceHistory(messages);
+    this.#replaceHistory(messages, { olderHistory: null });
     return true;
   }
 
@@ -482,7 +599,7 @@ export class ChatSessionState {
     }
   }
 
-  #history(messages: Message[]): Partial<ChatSnapshot> {
+  #history(messages: Message[], olderHistory = this.#snapshot.olderHistory): Partial<ChatSnapshot> {
     const contextBySession = { ...this.#snapshot.contextBySession };
     const id = this.#snapshot.selection.sessionId;
     if (id) {
@@ -493,13 +610,16 @@ export class ChatSessionState {
     return {
       messages,
       contextBySession,
-      visibleHistoryStartIndex: findHistoryWindowStart(messages, HISTORY_TURNS),
+      olderHistory,
+      visibleHistoryStartIndex: olderHistory ? 0 : findHistoryWindowStart(messages, HISTORY_TURNS),
     };
   }
 
   #replaceHistory(messages: Message[], changes: Partial<ChatSnapshot> = {}) {
     this.#savedLoad = null;
-    this.#update({ ...this.#history(messages), ...changes });
+    this.#olderLoad = null;
+    const { olderHistory = this.#snapshot.olderHistory, ...rest } = changes;
+    this.#update({ ...this.#history(messages, olderHistory), loadingOlderHistory: false, ...rest });
   }
 
   showOlderMessages() {
@@ -540,7 +660,7 @@ export class ChatSessionState {
     const run: AnswerRun = { kind: "answer", bot, sessionId, questionId: pendingQuestion.question_id };
     this.#beginRun(run, {
       pendingQuestion: null,
-      messages: [...messages, { role: "user", content: text }],
+      messages: [...messages, { role: "user", content: text, answer_to_question_id: pendingQuestion.question_id }],
     });
     return run;
   }
@@ -549,10 +669,11 @@ export class ChatSessionState {
     const { activeRun, selection, messages } = this.#snapshot;
     const sessionId = selection.sessionId;
     if (!this.ownsBot(bot) || !sessionId || activeRun) return null;
+    if (!editableAssistantMessageIds(messages).has(messageId)) return null;
     const bounds = findAssistantTurnBounds(messages, messageId);
+    if (!bounds || bounds.turnEnd !== messages.length) return null;
     const run: RegenerateRun = { kind: "regenerate", bot, sessionId, messageId, previousMessages: messages };
-    const remaining = bounds
-      ? [...messages.slice(0, bounds.userIndex + 1), ...messages.slice(bounds.turnEnd)] : messages;
+    const remaining = [...messages.slice(0, bounds.userIndex + 1), ...messages.slice(bounds.turnEnd)];
     this.#beginRun(run, this.#history(remaining));
     return run;
   }

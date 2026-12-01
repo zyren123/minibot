@@ -48,6 +48,8 @@ def records(directory):
             "run_waiting": {"message_id"}, "run_resumed": {"message_id"},
             "model_start": {"invocation_id", "message_id", "parent_user_message_id"},
             "model_end": {"invocation_id", "status", "duration_ms"},
+            "model_context": {"invocation_id", "compaction_id", "input_message_ids"},
+            "context_compaction": {"compaction_id", "status", "trigger", "checkpoint"},
             "assistant_message": {"message_id"},
             "tool_start": {"invocation_id", "tool_call_id", "tool_name", "message_id"},
             "tool_end": {"invocation_id", "tool_call_id", "tool_name", "message_id", "status", "is_error",

@@ -27,18 +27,19 @@ async def check(summary, finish, advances):
             session=SessionConfig(sessions_dir=str(root / "sessions")),
         ), session_id="compaction-check")
         constraint = "施工约束：保留手工审批。"
-        responses = iter((reply("Acknowledged", total=17000), reply(summary, finish)))
+        responses = iter((reply("Started"), reply("Acknowledged", total=17000), reply(summary, finish)))
 
         async def model(**kwargs):
             return next(responses)
 
         bot.agent.client.create_message_async = model
         try:
-            result = await bot.chat(constraint)
+            await bot.chat(constraint)
+            result = await bot.chat("Continue the same task.")
             advanced = any(message.get("is_compaction") for message in result.messages)
             assert advanced == advances, f"Compaction boundary advanced={advanced} for {finish} {summary!r}"
             history = bot._session_manager.load(bot.session_id)
-            assert any(message.get("content") == constraint for message in history) != advances
+            assert any(message["role"] == "user" and message.get("content") == constraint for message in history) != advances
         finally:
             await bot.agent.close_client()
 

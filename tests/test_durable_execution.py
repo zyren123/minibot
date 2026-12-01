@@ -343,21 +343,24 @@ async def test_compaction_preserves_original_prompt_and_completed_tool_in_jsonl(
     reply["usage"] = {"prompt_tokens": 6_700, "completion_tokens": 10, "total_tokens": 6_710}
     summary = response()
     summary["choices"][0]["message"]["content"] = "Compacted summary"
-    replies = iter([response(call("effect", {"label": "second"})), reply, summary])
+    replies = iter([response(), response(call("effect", {"label": "second"})), reply, summary])
 
     async def model(**kwargs):
         return next(replies)
 
     bot.agent.client.create_message_async = model
+    await bot.chat("Earlier turn to summarize")
     result = await bot.chat("Original unabridged prompt")
 
     path = bot._session_manager.store._find_path(bot.session_id)
     stored = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert result.assistant_text == "done"
-    assert stored[0]["content"] == "Original unabridged prompt"
+    assert stored[0]["content"] == "Earlier turn to summarize"
+    assert any(message["content"] == "Original unabridged prompt" for message in stored)
     assert any(message["role"] == "tool" and message["content"] == "second" for message in stored)
     assert any(message.get("is_compaction") for message in stored)
-    assert stored[-1]["content"] == "done"
+    assert stored[-2]["content"] == "done"
+    assert stored[-1]["compaction"]["after_message_id"] == stored[-2]["message_id"]
 
 
 @pytest.mark.asyncio

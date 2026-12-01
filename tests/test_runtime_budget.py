@@ -170,7 +170,11 @@ async def test_optional_compaction_preserves_finished_reply_at_model_cap(tmp_pat
     response = _response(content="finished")
     response.usage = SimpleNamespace(prompt_tokens=16000, completion_tokens=1, total_tokens=16001)
     agent.client = RepeatingClient(response)
-    history = await agent.run_loop([user_message()])
+    history = await agent.run_loop([
+        {"role": "user", "message_id": "older-user", "content": "Earlier task"},
+        {"role": "assistant", "message_id": "older-answer", "content": "Earlier reply"},
+        {**user_message(), "message_id": "current-user"},
+    ])
     assert history[-1]["content"] == "finished"
     assert len(agent.client.requests) == 1
 

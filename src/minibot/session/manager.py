@@ -25,8 +25,12 @@ class SessionManager:
         return session_id
 
     def load(self, session_id: str) -> list[dict]:
-        """Load conversation history for a session."""
+        """Load model history for a session."""
         return self.store.load(session_id)
+
+    def load_transcript(self, session_id: str) -> list[dict]:
+        """Load the complete transcript for a session."""
+        return self.store.load_transcript(session_id)
 
     def append_message(self, session_id: str, message: dict) -> None:
         """Persist a single message to the session."""

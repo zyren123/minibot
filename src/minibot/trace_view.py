@@ -13,6 +13,7 @@ from typing import Literal, Protocol, TextIO
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, JsonValue, ValidationError
 
 from .session.messages import normalize_tool_calls
+from .traces import CompactionTrigger
 
 
 TraceKind = Literal["message", "model", "tool", "agent", "wait", "event"]
@@ -61,12 +62,74 @@ class TraceSession(BaseModel):
     runs: list[TraceRun]
 
 
+class TraceSampleEvent(BaseModel):
+    run_id: str
+    event_id: str
+
+
+class TraceCompactionSample(BaseModel):
+    id: str
+    compaction_id: str
+    first_model_invocation_id: str
+    input_message_ids: list[str]
+    events: list[TraceSampleEvent] = Field(default_factory=list)
+
+
+class TraceCompactionSamples(BaseModel):
+    session_id: str
+    samples: list[TraceCompactionSample] = Field(default_factory=list)
+
+
+def compaction_samples(session: TraceSession) -> TraceCompactionSamples:
+    timeline = []
+    for run_index, run in enumerate(session.runs):
+        started_at = datetime.fromisoformat(run.started_at).timestamp()
+        for event_index, event in enumerate(run.events):
+            if event.start_ms is None:
+                continue
+            dispatched_at = event.evidence.get("dispatched_at_ms")
+            elapsed = dispatched_at if isinstance(dispatched_at, (int, float)) else event.start_ms
+            timeline.append((started_at + elapsed / 1000, run_index, event_index))
+
+    samples: list[TraceCompactionSample] = []
+    active: TraceCompactionSample | None = None
+    for _, run_index, event_index in sorted(timeline):
+        run = session.runs[run_index]
+        event = run.events[event_index]
+        compaction_id = event.evidence.get("compaction_id")
+        input_ids = event.evidence.get("input_message_ids")
+        if (
+            event.kind == "model" and isinstance(compaction_id, str) and isinstance(input_ids, list)
+            and (active is None or active.compaction_id != compaction_id)
+        ):
+            active = TraceCompactionSample(
+                id=event.id, compaction_id=compaction_id, first_model_invocation_id=event.id,
+                input_message_ids=[message_id for message_id in input_ids if isinstance(message_id, str)],
+            )
+            samples.append(active)
+        if active is not None:
+            active.events.append(TraceSampleEvent(run_id=run.id, event_id=event.id))
+    return TraceCompactionSamples(session_id=session.session_id, samples=samples)
+
+
 class TraceAdapter(Protocol):
     def read_session(self, session_id: str) -> TraceSession: ...
 
 
 class _SessionHistory(Protocol):
-    def load(self, session_id: str) -> list[dict]: ...
+    def load_transcript(self, session_id: str) -> list[dict]: ...
+
+
+class _Checkpoint(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore")
+
+    version: Literal[1]
+    covered_through_message_id: str
+    first_retained_message_id: str | None
+    after_message_id: str
+    trigger: CompactionTrigger
+    tokens_before: int = Field(ge=0)
+    tokens_after: int = Field(ge=0)
 
 
 class _Row(BaseModel):
@@ -106,6 +169,10 @@ class _Row(BaseModel):
     artifact_tool_name: str | None = None
     content_type: str | None = None
     size_bytes: int | None = None
+    compaction_id: str | None = None
+    trigger: CompactionTrigger | None = None
+    checkpoint: _Checkpoint | None = None
+    input_message_ids: list[str] | None = None
 
 
 _RUN_NAME = re.compile(r"[0-9a-f]{32}\.jsonl")
@@ -229,13 +296,22 @@ _EVENT_LABELS = {
     "artifact_read": "Artifact read",
 }
 
+_COMPACTION_LABELS = {
+    "completed": "Context compacted",
+    "failed": "Context compaction failed",
+    "skipped": "Context compaction skipped",
+}
+
 _FAILURES = {"failed", "interrupted", "error", "context_window_exceeded", "budget_exceeded"}
 
 
 def _metadata(row: _Row) -> dict[str, JsonValue]:
-    return row.model_dump(exclude={
+    evidence = row.model_dump(exclude={
         "bot_id", "session_id", "version", "elapsed_ms", "started_at", "duration_ms", "is_error", "status",
     }, exclude_none=True)
+    if row.checkpoint is not None:
+        evidence["checkpoint"] = row.checkpoint.model_dump()
+    return evidence
 
 
 def _parent(row: _Row) -> str | None:
@@ -251,8 +327,13 @@ class _RunProjection:
         self.rows = rows
         self.messages = messages
         self.spans: dict[str, tuple[_Row, _Row | None]] = {}
+        self.contexts: dict[str, _Row] = {}
         endings: dict[tuple[str, str, str | None], _Row | None] = {}
+        contexts: dict[str, _Row | None] = {}
         for row in rows:
+            if row.event == "model_context" and row.invocation_id and self.start.bot_id:
+                key = row.invocation_id
+                contexts[key] = None if key in contexts else row
             identity = _ENDS.get(row.event)
             event_id = getattr(row, identity) if identity else None
             if event_id:
@@ -273,6 +354,10 @@ class _RunProjection:
             ):
                 end = None
             self.spans[event_id] = (row, end)
+            context = contexts.get(event_id)
+            if (row.event == "model_start" and context is not None and row.sequence < context.sequence
+                    and (end is None or context.sequence < end.sequence)):
+                self.contexts[event_id] = context
 
     def _tool_fields(self, row: _Row, end: _Row | None) -> list[TraceField]:
         if row.event != "tool_start":
@@ -308,6 +393,12 @@ class _RunProjection:
                 label = _model_label(message)
                 body = _fields(("Message", message.get("content") or None), ("Reasoning", message.get("reasoning")))
             evidence = _metadata(row)
+            context = self.contexts.get(event_id)
+            if context is not None and context.compaction_id and context.input_message_ids:
+                evidence.update(
+                    compaction_id=context.compaction_id, input_message_ids=context.input_message_ids,
+                    dispatched_at_ms=context.elapsed_ms,
+                )
             if end is not None:
                 evidence["end"] = _metadata(end)
             events[row.sequence] = TraceEvent(
@@ -354,6 +445,11 @@ class _RunProjection:
                     id=f"child:{row.sequence}", kind="agent", label=row.agent_type or "Agent",
                     start_ms=row.elapsed_ms, parent_id=_parent(row), evidence=_metadata(row),
                 )
+            elif row.event == "context_compaction" and row.status in _COMPACTION_LABELS and self.start.bot_id:
+                events[row.sequence] = TraceEvent(
+                    id=f"event:{row.sequence}", kind="event", label=_COMPACTION_LABELS[row.status],
+                    start_ms=row.elapsed_ms, status=row.status, is_error=row.status == "failed", evidence=_metadata(row),
+                )
             elif row.event in _EVENT_LABELS:
                 events[row.sequence] = TraceEvent(
                     id=f"event:{row.sequence}", kind="event", label=_EVENT_LABELS[row.event],
@@ -399,7 +495,7 @@ class MiniBotTraceAdapter:
         runs: list[TraceRun] = []
         if self.directory is not None:
             try:
-                history = self.history.load(session_id)
+                history = self.history.load_transcript(session_id)
             except (OSError, ValueError, TypeError):
                 history = []
             messages = _Messages(history)

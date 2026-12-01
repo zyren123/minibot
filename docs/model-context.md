@@ -35,11 +35,16 @@ the truncation marker and leaves the saved history intact.
 MiniBot reserves space up to the configured completion cap and remaining
 [run output budget](runtime-budget.md). If the request needs more space, it
 omits older turns from the model request. It retains the newest user turn,
-including ask-user replies and tool calls with their results, and keeps
-explicit system and developer messages. Older summaries can also be omitted.
-The saved conversation keeps the omitted messages.
+including ask-user replies and tool calls with their results. It keeps explicit
+system and developer messages and the active versioned compaction summary. The
+saved conversation keeps the omitted messages.
 
 If the retained input cannot leave the preferred output room, MiniBot reduces
 the completion cap. If the input leaves no room for a completion, MiniBot
-reports `context_window_exceeded` before calling the provider. An optional
-compaction request only runs when it can fit the history it needs to summarize.
+reports `context_window_exceeded` before calling the provider.
+
+Automatic compaction checks the estimated input and reported usage at safe
+message boundaries. MiniBot reserves completion space and retains recent whole
+turns within the remaining budget. It summarizes the older prefix. A successful
+summary adds a checkpoint to the same transcript, where Chat can show it alongside
+the original messages. An invalid summary leaves the previous checkpoint active.

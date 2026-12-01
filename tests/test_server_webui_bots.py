@@ -2126,3 +2126,150 @@ def test_bot_subagent_candidates_and_cleanup(client: TestClient, server_env: dic
 
     cfg_after = client.get(f"/api/bots/{owner_id}/config").json()
     assert cfg_after["attached_subagent_bot_ids"] == []
+
+
+def test_session_history_pages_keep_whole_turns_after_compaction(client, server_env, monkeypatch):
+    session_id = client.post("/api/sessions").json()["session_id"]
+    sessions = SessionManager(server_env["home"] / "sessions")
+    sessions.overwrite(session_id, [
+        {"role": "system", "content": "规则"},
+        {"role": "user", "message_id": "first", "content": "查看原始记录"},
+        {"role": "assistant", "message_id": "ask", "content": "选哪一项？"},
+        {"role": "tool", "message_id": "tool", "content": "等待确认"},
+        {"role": "user", "message_id": "answer", "content": "蓝色", "answer_to_question_id": "call"},
+        {"role": "assistant", "message_id": "reply", "content": "已处理", "parent_user_message_id": "answer"},
+        {"role": "assistant", "message_id": "summary", "content": "摘要", "is_compaction": True},
+        {"role": "user", "message_id": "latest", "content": "继续"},
+        {"role": "assistant", "message_id": "latest-reply", "content": "完成"},
+    ])
+    path = next(sessions.sessions_dir.rglob(f"{session_id}.jsonl"))
+    read_text = Path.read_text
+
+    def require_utf8(file, *args, **kwargs):
+        if file == path:
+            assert kwargs.get("encoding") == "utf-8"
+        return read_text(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", require_utf8)
+    uri = f"/api/bots/default/sessions/{session_id}"
+    latest = client.get(uri, params={"limit": 1}).json()
+    assert [message["message_id"] for message in latest["messages"]] == ["latest", "latest-reply"]
+    cursor = latest["next_before"]
+    assert cursor
+
+    sessions.append_message(session_id, {"role": "user", "message_id": "new", "content": "再试一次"})
+    older = client.get(f"/api/sessions/{session_id}", params={"limit": 1, "before": cursor}).json()
+    assert [message["message_id"] for message in older["messages"]] == [None, "first", "ask", "tool", "answer", "reply", "summary"]
+    assert older["messages"][1]["content"] == "查看原始记录"
+    assert older["messages"][4]["answer_to_question_id"] == "call"
+    assert older["next_before"] is None
+    assert len(client.get(uri).json()["messages"]) == 10
+    assert [message["message_id"] for message in sessions.load(session_id)] == ["summary", "latest", "latest-reply", "new"]
+    assert client.get(uri, params={"before": "invalid"}).status_code == 400
+
+
+@pytest.mark.parametrize("operation", ["delete", "regenerate"])
+def test_post_compaction_action_preserves_unrelated_original_turns(client, server_env, monkeypatch, operation):
+    from src.minibot.server.manager import AgentManager
+
+    session_id = client.post("/api/sessions").json()["session_id"]
+    sessions = SessionManager(server_env["home"] / "sessions")
+    original = [
+        {"role": "user", "message_id": "first", "content": "最早的原文"},
+        {"role": "assistant", "message_id": "summary", "content": "旧上下文摘要", "is_compaction": True},
+        {"role": "assistant", "message_id": "first-reply", "content": "最早的回复", "parent_user_message_id": "first"},
+    ]
+    sessions.overwrite(session_id, original + [
+        {"role": "user", "message_id": "latest", "content": "最新任务"},
+        {"role": "assistant", "message_id": "ask", "content": "选哪一项？", "parent_user_message_id": "latest"},
+        {"role": "user", "message_id": "answer", "content": "蓝色", "answer_to_question_id": "call"},
+        {"role": "assistant", "message_id": "latest-reply", "content": "完成", "parent_user_message_id": "answer"},
+    ])
+    uri = f"/api/bots/default/sessions/{session_id}/messages"
+
+    async def get_bot(self, bot_id, sid):
+        class FakeBot:
+            async def chat(self, prompt, *, session_id):
+                assert prompt == "最新任务"
+                sessions.append_message(session_id, {"role": "user", "message_id": "retry", "content": prompt})
+                sessions.append_message(session_id, {
+                    "role": "assistant", "message_id": "retry-reply", "content": "重新完成", "parent_user_message_id": "retry",
+                })
+
+        assert (bot_id, sid) == ("default", session_id)
+        return FakeBot()
+
+    monkeypatch.setattr(AgentManager, "get_bot", get_bot)
+    for message_id in ("summary", "first-reply"):
+        assert client.delete(f"{uri}/{message_id}").status_code == 400
+    if operation == "delete":
+        response = client.delete(f"{uri}/latest-reply")
+    else:
+        response = client.post(f"{uri}/latest-reply/regenerate")
+    assert response.status_code == 200, response.text
+    ids = [message["message_id"] for message in response.json()["messages"]]
+    expected = ["first", "summary", "first-reply"]
+    if operation == "regenerate":
+        expected += ["retry", "retry-reply"]
+    assert ids == expected
+    persisted = client.get(f"/api/sessions/{session_id}").json()["messages"]
+    assert [message["message_id"] for message in persisted] == expected
+    assert persisted[0]["content"] == "最早的原文"
+
+
+def test_session_overwrite_failure_keeps_original_text(tmp_path, monkeypatch):
+    from src.minibot.session import store
+
+    sessions = SessionManager(tmp_path)
+    session_id = sessions.create()
+    original = [
+        {"role": "user", "content": "原始记录", "message_id": "original"},
+        {"role": "assistant", "content": "回复", "message_id": "reply"},
+    ]
+    sessions.overwrite(session_id, original)
+    temporary_file = store.tempfile.NamedTemporaryFile
+    dumps = store.json.dumps
+
+    def require_utf8(*args, **kwargs):
+        assert kwargs.get("encoding") == "utf-8"
+        return temporary_file(*args, **kwargs)
+
+    def fail_second_row(value, **kwargs):
+        if value["message_id"] == "broken":
+            raise OSError("simulated interrupted write")
+        return dumps(value, **kwargs)
+
+    monkeypatch.setattr(store.tempfile, "NamedTemporaryFile", require_utf8)
+    monkeypatch.setattr(store.json, "dumps", fail_second_row)
+    with pytest.raises(OSError, match="interrupted write"):
+        sessions.overwrite(session_id, original[:1] + [{"role": "user", "message_id": "broken", "content": "丢失"}])
+    assert sessions.load(session_id) == original
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_trace_joins_precompaction_originals_by_persisted_message_id(server_env, monkeypatch):
+    from src.minibot.server import app as server
+    from src.minibot.server.manager import AgentManager
+    from src.minibot.traces import RunTrace
+
+    manager = AgentManager(workdir=server_env["workdir"])
+    trace_dir = server_env["home"] / "traces"
+    manager._base_config.trace_dir = trace_dir
+    monkeypatch.setattr(server, "AgentManager", lambda **kwargs: manager)
+    sessions = manager.sessions_for("default")
+    session_id = sessions.create()
+    sessions.overwrite(session_id, [
+        {"role": "user", "message_id": "old-user", "content": "修复空列"},
+        {"role": "assistant", "message_id": "old-reply", "content": "已确认问题"},
+        {"role": "assistant", "message_id": "summary", "content": "摘要", "is_compaction": True},
+    ])
+    trace = RunTrace(trace_dir, session_id, bot_id="default", user_message_id="old-user")
+    trace.observe({"type": "assistant_end"}, message_id="old-reply")
+    trace.close("completed")
+    client = TestClient(server.create_app(workdir=server_env["workdir"]))
+    result = client.get(f"/api/bots/default/sessions/{session_id}/trace")
+    assert result.status_code == 200, result.text
+    (run,) = result.json()["runs"]
+    assert run["id"] == trace.run_id
+    assert run["title"] == "修复空列"
+    assert run["events"][-1]["fields"] == [{"label": "Message", "source": "session", "value": "已确认问题"}]

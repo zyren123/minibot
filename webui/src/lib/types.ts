@@ -107,8 +107,27 @@ export type ToolApprovalResolvedEvent = {
   tool_name?: string;
 };
 
+export type ContextCompaction = {
+  version: 1;
+  covered_through_message_id: string;
+  first_retained_message_id: string | null;
+  after_message_id: string;
+  trigger: "usage" | "estimate";
+  tokens_before: number;
+  tokens_after: number;
+};
+
+export type ContextCompactionEvent = {
+  type: "context_compaction";
+  session_id?: string;
+  message_id: string;
+  content: string;
+  compaction: ContextCompaction;
+  context_usage?: Usage;
+};
+
 export type ToolApprovalEvent = ToolApprovalRequestEvent | ToolApprovalResolvedEvent;
-export type StreamEvent = ChatStreamEvent | ToolApprovalEvent;
+export type StreamEvent = ChatStreamEvent | ToolApprovalEvent | ContextCompactionEvent;
 
 export type SessionMeta = {
   session_id: string;
@@ -140,7 +159,9 @@ export type Message = {
   tool_hook_phase?: "pre" | "post" | null;
   tool_args?: Record<string, unknown> | null;
   is_error?: boolean | null;
-  is_compaction?: boolean;
+  is_compaction?: boolean | null;
+  compaction?: ContextCompaction | null;
+  answer_to_question_id?: string | null;
   parent_user_message_id?: string | null;
   completion_state?: "complete" | "interrupted" | null;
   reasoning?: string | null;
@@ -155,6 +176,7 @@ export type Message = {
 export type SessionData = {
   session_id: string;
   messages: Message[];
+  next_before?: string | null;
 };
 
 export type DeletedMessageResult = {

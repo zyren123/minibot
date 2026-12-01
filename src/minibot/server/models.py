@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ..config.schema import NovelMemoConnection, WorkspaceMemoryProvider
-
+from ..session.compaction import CompactionCheckpoint
 from ..tools.result import ToolStatus
 
 
@@ -37,7 +37,9 @@ class MessageResponse(BaseModel):
     tool_hook_error: str | None = None
     tool_hook_phase: Literal["pre", "post"] | None = None
     is_compaction: bool | None = None
+    compaction: CompactionCheckpoint | None = None
     parent_user_message_id: str | None = None
+    answer_to_question_id: str | None = None
     completion_state: str | None = None
     reasoning: str | None = None
     usage: UsageResponse | None = None
@@ -48,6 +50,7 @@ class MessageResponse(BaseModel):
 class SessionMessagesResponse(BaseModel):
     session_id: str
     messages: list[MessageResponse] = Field(default_factory=list)
+    next_before: str | None = None
 
 
 class MessageDeleteResponse(BaseModel):

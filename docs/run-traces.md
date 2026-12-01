@@ -46,6 +46,13 @@ Use a null offset or duration when the source has no timing for that event.
 The inspector uses event types and parent links without interpreting the original
 log format. The MiniBot adapter is installed with the server.
 
+Compaction appears as an event in the current run. A later model invocation
+links to the checkpoint it used and lists the message IDs in its prepared input.
+Fetch `GET /api/bots/{bot_id}/sessions/{session_id}/compaction-samples` to get
+each sample's first invocation, input message IDs, and event references. A sample
+starts at the first dispatch using its checkpoint. The endpoint requires recorded
+Trace events. It returns references to session data.
+
 ## Records
 
 Each execution segment owns an exclusively created `<run_id>.jsonl` file. Different sessions and processes use separate UUIDs and files. Every line is flushed before execution proceeds. There is no background buffer or shared append file.
@@ -57,6 +64,8 @@ All records contain `version`, `event`, `run_id`, `session_id`, `sequence`, and 
 | `run_start` | `scope`, `parent_run_id`, `started_at`, optional `bot_id` and `user_message_id` |
 | `model_start` | `invocation_id`, `message_id`, optional `parent_user_message_id` |
 | `model_end` | `invocation_id`, `message_id`, `status`, `duration_ms` |
+| `model_context` | `invocation_id`, `compaction_id`, ordered `input_message_ids` |
+| `context_compaction` | `compaction_id`, result `status`, `trigger`, checkpoint metadata on success |
 | `assistant_message` | `message_id` |
 | `tool_start` | `invocation_id`, `tool_call_id`, `tool_name`, optional assistant `message_id` |
 | `tool_end` | Same invocation fields, `status`, `is_error`, `duration_ms`, optional `exit_code`, `hook_phase` and tool result `message_id` |

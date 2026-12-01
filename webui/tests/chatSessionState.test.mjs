@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ChatSessionState } from "../src/views/chatSessionState.ts";
+import { parseContextCompactionEvent } from "../src/lib/contextCompaction.ts";
+import { ChatSessionState, editableAssistantMessageIds } from "../src/views/chatSessionState.ts";
 
 function session() {
   const chat = new ChatSessionState("writer");
@@ -239,4 +240,89 @@ test("a late approval response cannot replace the next turn's notice in the same
   });
   chat.finishApproval(decision, "stale");
   assert.deepEqual(chat.getSnapshot().toolApprovalNotice, { kind: "auto_review", approved: false, toolName: "write_file" });
+});
+
+test("earlier pages prepend complete history without replacing live messages or crossing a session visit", () => {
+  const chat = session();
+  const { selection } = chat.getSnapshot();
+  const turn = [
+    { role: "user", content: "Current question", message_id: "latest-user" },
+    { role: "assistant", content: "Saved answer", message_id: "latest-answer", parent_user_message_id: "latest-user" },
+  ];
+  chat.acceptSaved(chat.beginLoad(selection), turn, null, "page-1");
+  const older = chat.beginOlderLoad(selection);
+  assert.equal(older.before, "page-1");
+  assert.equal(chat.getSnapshot().loadingOlderHistory, true);
+  assert.equal(chat.beginOlderLoad(selection), null);
+
+  const run = chat.beginSend(selection.bot);
+  chat.recordSend(run, "New turn");
+  chat.applyStreamEvent(run, "draft", { type: "assistant_delta", message_id: "live", delta_text: "Still writing" });
+  const prior = { role: "user", content: "Earlier question", message_id: "earlier" };
+  assert.equal(chat.acceptOlder(older, [prior, ...turn], "page-2"), true);
+  assert.deepEqual(chat.getSnapshot().messages.map(({ content }) => content),
+    ["Earlier question", "Current question", "Saved answer", "New turn", "Still writing"]);
+  assert.equal(chat.getSnapshot().loadingOlderHistory, false);
+
+  const refreshed = chat.beginLoad(selection, run);
+  chat.acceptSaved(refreshed, [...turn,
+    { role: "user", content: "New turn", message_id: "new-user" },
+    { role: "assistant", content: "Finished answer", message_id: "live", parent_user_message_id: "new-user" },
+  ], null, "latest-page");
+  assert.deepEqual(chat.getSnapshot().messages.map(({ content }) => content),
+    ["Earlier question", "Current question", "Saved answer", "New turn", "Finished answer"]);
+  const stale = chat.beginOlderLoad(selection);
+  assert.equal(stale.before, "page-2");
+
+  chat.finishRun(run);
+  chat.chooseSession("notes");
+  chat.chooseSession("draft");
+  assert.equal(chat.acceptOlder(stale, [prior], null), false);
+  assert.deepEqual(chat.getSnapshot().messages, []);
+  assert.equal(chat.getSnapshot().loadingOlderHistory, false);
+});
+
+test("a compaction checkpoint stays at its anchor and protects turns crossing it", () => {
+  const chat = session();
+  const { selection } = chat.getSnapshot();
+  const saved = [
+    { role: "user", content: "Before", message_id: "before-user" },
+    { role: "assistant", content: "Older answer", message_id: "before-answer", parent_user_message_id: "before-user" },
+  ];
+  chat.acceptSaved(chat.beginLoad(selection), saved, null, null);
+  const run = chat.beginSend(selection.bot);
+  chat.recordSend(run, "One more turn");
+  chat.applyStreamEvent(run, "draft", {
+    type: "tool_result", message_id: "result", tool_call_id: "call", tool_name: "read_file", tool_output: "Rows",
+  });
+  const compaction = {
+    version: 1, covered_through_message_id: "before-answer", first_retained_message_id: null,
+    after_message_id: "result", trigger: "estimate", tokens_before: 8500, tokens_after: 3000,
+  };
+  const checkpoint = parseContextCompactionEvent({
+    type: "context_compaction", session_id: "draft", message_id: "checkpoint", content: "Task summary", compaction,
+  });
+  assert.equal(checkpoint.type, "context_compaction");
+  assert.equal(parseContextCompactionEvent({ ...checkpoint, compaction: { ...compaction, tokens_after: NaN } }), "invalid");
+  assert.equal(chat.applyStreamEvent(run, "draft", checkpoint), true);
+  assert.equal(chat.applyStreamEvent(run, "draft", checkpoint), false);
+  chat.applyStreamEvent(run, "draft", { type: "assistant_delta", message_id: "after", delta_text: "Next reply" });
+  assert.deepEqual(chat.getSnapshot().messages.map(({ content }) => content),
+    ["Before", "Older answer", "One more turn", "Rows", "Task summary", "Next reply"]);
+  assert.deepEqual(chat.getSnapshot().contextBySession.draft, { totalTokens: 3000, compacted: true });
+  assert.equal(chat.getSnapshot().messages[4].is_compaction, true);
+  assert.equal(chat.getSnapshot().messages[4].compaction, checkpoint.compaction);
+
+  chat.finishRun(run);
+  const reopened = [
+    ...chat.getSnapshot().messages,
+    { role: "user", content: "Editable turn", message_id: "new-user" },
+    { role: "user", content: "Answer to tool", message_id: "choice", answer_to_question_id: "question" },
+    { role: "assistant", content: "Done", message_id: "editable", parent_user_message_id: "choice" },
+  ];
+  chat.acceptSaved(chat.beginLoad(selection), reopened, null, null);
+  assert.deepEqual([...editableAssistantMessageIds(chat.getSnapshot().messages)], ["editable"]);
+  assert.equal(chat.beginRegenerate(selection.bot, "checkpoint"), null);
+  assert.equal(chat.beginRegenerate(selection.bot, "after"), null);
+  assert.equal(chat.beginRegenerate(selection.bot, "editable").messageId, "editable");
 });

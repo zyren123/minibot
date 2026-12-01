@@ -42,6 +42,12 @@ async def test_repository_rules_follow_paths_through_compaction(tmp_path, summar
         session=SessionConfig(sessions_dir=str(tmp_path / "sessions")),
     )
     bot = Minibot(config=config, session_id="rules")
+    prior = "上一轮已经核对的约束"
+    bot._session_manager.append_message("rules", {"role": "user", "message_id": "prior-user", "content": prior})
+    bot._session_manager.append_message("rules", {
+        "role": "assistant", "message_id": "prior-answer", "content": "核对完成",
+    })
+    bot.set_session("rules")
     requests = []
     replies = iter([
         ("", "tool_calls", [tool("edit-first", "edit_file", path="a/note.txt", old_text="a", new_text="edited")], None),
@@ -82,7 +88,8 @@ async def test_repository_rules_follow_paths_through_compaction(tmp_path, summar
     assert "B_RULE" in system(4) and "A_RULE" not in system(4) and "ROOT_RULE" in system(4)
     assert (work / "a" / "note.txt").read_text(encoding="utf-8") == "edited"
     assert any(message.get("is_compaction") for message in result.messages) == compacted
-    assert any(original == message["content"] for message in requests[4]["messages"]) != compacted
+    assert any(original == message["content"] for message in requests[4]["messages"])
+    assert any(prior == message["content"] for message in requests[4]["messages"]) != compacted
     [history_file] = list((tmp_path / "sessions").rglob("*.jsonl"))
     raw_messages = [json.loads(line) for line in history_file.read_text(encoding="utf-8").splitlines()]
     assert any(message["content"] == original for message in raw_messages)

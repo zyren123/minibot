@@ -1092,7 +1092,10 @@ class Minibot:
             }
             self.messages.append(error_msg)
 
-        new_messages = self.messages if published else self.messages[pre_len:]
+        if published:
+            new_messages = [message for message in self.messages if message.get("message_id")]
+        else:
+            new_messages = self.messages[pre_len:]
         if self._session_manager is not None:
             persisted_ids = self._persisted_ids_for_active_run() | published
             for msg in new_messages:
