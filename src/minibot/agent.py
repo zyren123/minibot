@@ -29,7 +29,7 @@ from .core.repository_rules import RepositoryRules
 from .core.run_store import DurableRunError, DurableRunPaused, RunJournal, RunStore, StepState
 from .core.workspace import WorkspaceIdentity
 from .core.runtime_budget import RuntimeBudget, RuntimeBudgetExceeded, current_budget
-from .core.tool_args import parse_tool_arguments
+from .core.tool_batch import ToolBatch, ToolInvocation, is_ask_user_tool
 from .tools.registry import ToolRegistry
 from .tools.result import ToolOutcome
 from .tools.execution import execute_with_hooks
@@ -40,7 +40,6 @@ from .tools.permissions import (
 from .tools.builtin.artifact import ReadArtifactTool, SearchArtifactTool
 from .tools.builtin.bash_execution import ExecutionCleanupCancelledError
 from .tools.builtin.workspace_backend import DockerBackend, LocalBackend, WorkspaceBackend
-from .tools.builtin.ask_user import normalize_ask_user_prompt_and_options
 from .tools.builtin import (
     AskUserQuestionTool,
     BashTool,
@@ -679,26 +678,6 @@ You are now live. Await instructions and begin the loop.""",
             prompt = f"{prompt}\n\n{self.extra_system_prompt}\n"
 
         return prompt
-
-    @staticmethod
-    def _is_ask_user_tool(name: str) -> bool:
-        return name.strip().lower() == "askuserquestion"
-
-    @staticmethod
-    def _normalize_ask_user_payload(raw: dict[str, Any], *, question_id: str) -> dict[str, Any]:
-        prompt = str(raw.get("prompt") or "").strip()
-        if not prompt:
-            raise ValueError("askuserquestion requires a non-empty prompt")
-
-        prompt, options = normalize_ask_user_prompt_and_options(prompt, raw.get("options") or [])
-
-        return {
-            "question_id": question_id,
-            "prompt": prompt,
-            "options": options,
-            "allow_free_text": bool(raw.get("allow_free_text", True)),
-            "required": bool(raw.get("required", True)),
-        }
 
     @staticmethod
     def _normalize_ask_user_answer(
@@ -1548,15 +1527,11 @@ You are now live. Await instructions and begin the loop.""",
     ) -> list[dict]:
         """Run the main agent loop."""
         if journal is not None:
-            checkpoint = journal.checkpoint()
-            if checkpoint.assistant_message is not None:
-                assistant = checkpoint.assistant_message
-                steps = journal.batch_steps(assistant["message_id"])
-                await self._dispatch_tool_batch(
-                    messages, assistant, [(step.provider_call_id, step.name, step.arguments) for step in steps],
-                    budget, interrupt_queue, journal=journal, steps=steps, durable_answer=durable_answer,
+            batch = ToolBatch.restore(journal)
+            if batch is not None:
+                await self._run_tool_batch(
+                    messages, batch, budget, interrupt_queue, journal=journal, durable_answer=durable_answer,
                 )
-                journal.save_messages(messages)
 
         artifact_run = current_artifacts.get()
         memory_notes = ""
@@ -1641,7 +1616,7 @@ You are now live. Await instructions and begin the loop.""",
             reasoning = reply.reasoning
             finish_reason = reply.finish_reason
             usage = reply.usage
-            tool_calls = reply.tool_calls
+            calls = reply.tool_calls
 
             reported_tokens = (usage or {}).get("total_tokens", 0)
             if usage:
@@ -1652,10 +1627,9 @@ You are now live. Await instructions and begin the loop.""",
                 if self._ui_enabled():
                     print_system(rf"\[Context: {reported_tokens}/{max_context_tokens}]")
 
-            calls = [(call.id, call.name, call.arguments) for call in tool_calls]
             tool_call_summaries = [
-                {"id": call_id, "name": name, "arguments": arguments}
-                for call_id, name, arguments in calls if not self._is_ask_user_tool(name)
+                {"id": call.id, "name": call.name, "arguments": call.arguments}
+                for call in calls if not is_ask_user_tool(call.name)
             ]
             assistant_msg: dict[str, Any] = {
                 "role": "assistant",
@@ -1668,21 +1642,14 @@ You are now live. Await instructions and begin the loop.""",
             if usage:
                 assistant_msg["usage"] = usage
             is_tool_batch = finish_reason == "tool_calls"
-            if is_tool_batch and tool_call_summaries:
-                assistant_msg["tool_calls"] = [
-                    {
-                        "id": call["id"],
-                        "type": "function",
-                        "function": {"name": call["name"], "arguments": call["arguments"]},
-                    }
-                    for call in tool_call_summaries
-                ]
             if is_tool_batch and self.repository_rules:
-                touched_scopes = self.repository_rules.scopes_for_batch(calls)
+                touched_scopes = self.repository_rules.scopes_for_batch(
+                    [(call.id, call.name, call.arguments) for call in calls],
+                )
                 if touched_scopes is not None:
                     assistant_msg["repository_rule_paths"] = touched_scopes
-            steps = journal.plan_batch(messages, assistant_msg, calls) if journal and is_tool_batch else []
-            if not is_tool_batch:
+            batch = ToolBatch.plan(messages, assistant_msg, calls, journal) if is_tool_batch else None
+            if batch is None:
                 messages.append(assistant_msg)
                 if journal is not None:
                     journal.save_messages(messages, complete=True)
@@ -1702,250 +1669,127 @@ You are now live. Await instructions and begin the loop.""",
 
             if content and self._ui_enabled() and not stream_rendered:
                 print_assistant(content, title=self._assistant_title())
-            if not is_tool_batch:
+            if batch is None:
                 await self._maybe_compact(
                     messages, system, tools, scopes, budget, interrupt_queue, journal, publish_messages,
                     reported_tokens=reported_tokens, turn_complete=True,
                 )
                 return messages
 
-            await self._dispatch_tool_batch(
-                messages, assistant_msg, calls, budget, interrupt_queue, journal=journal, steps=steps,
+            await self._run_tool_batch(
+                messages, batch, budget, interrupt_queue, journal=journal, publish_messages=publish_messages,
             )
-            if journal is not None:
-                journal.save_messages(messages)
-            elif publish_messages is not None:
-                publish_messages(messages)
 
-    async def _dispatch_tool_batch(
+    async def _run_tool_batch(
         self,
         messages: list[dict],
-        assistant_msg: dict[str, Any],
-        calls: list[tuple[str, str, str]],
+        batch: ToolBatch,
         budget: RuntimeBudget,
-        interrupt_queue: "asyncio.Queue[None] | None",
+        interrupt_queue: asyncio.Queue[None] | None,
         *,
         journal: RunJournal | None,
-        steps: list[StepState],
         durable_answer: dict[str, Any] | None = None,
+        publish_messages: Callable[[list[dict]], None] | None = None,
     ) -> None:
-        assistant_message_id = assistant_msg["message_id"]
-        parent_user_message_id = assistant_msg["parent_user_message_id"]
-        content = assistant_msg["content"]
-        usage = assistant_msg.get("usage")
-        compaction_context_usage = assistant_msg.get("context_usage")
-        assistant_msg_appended = False
-        tool_results: list[dict[str, Any]] = []
-        answered_calls: set[int] = set()
-        answer_messages: list[dict[str, Any]] = []
-        budget_stop: RuntimeBudgetExceeded | None = None
+        assistant = batch.assistant
+        assistant_message_id = assistant["message_id"]
         active_scopes = self.repository_rules.active_scopes(messages) if self.repository_rules else []
 
-        def result_message(
-            call_id: str, name: str, args: dict[str, Any], output: str, outcome: ToolOutcome,
-        ) -> dict[str, Any]:
-            return {
-                "role": "tool", "message_id": self._new_message_id(),
-                "parent_user_message_id": parent_user_message_id, "tool_call_id": call_id,
-                "tool_name": name, "tool_args": args, "content": output, **outcome.metadata(),
-            }
-
-        def show_question(question: dict[str, Any]) -> None:
-            nonlocal assistant_msg_appended
-            if not assistant_msg_appended:
-                assistant_msg.update({
-                    "content": question["prompt"] if not content.strip() else content,
-                    "interaction_type": "askuserquestion",
-                    "question_id": question["question_id"],
-                    "question_prompt": question["prompt"],
-                    "question_options": list(question["options"]),
-                    "question_allow_free_text": question["allow_free_text"],
-                    "question_required": question["required"],
-                    "question_pending": True,
-                })
-                messages.append(assistant_msg)
-                assistant_msg_appended = True
-
-        for index, (tc_id, tc_name, tc_args_raw) in enumerate(calls):
-            step = steps[index] if journal is not None else None
-            is_question = self._is_ask_user_tool(tc_name)
-            if journal is not None:
-                journal.check_pause()
-                if step.status == "completed":
-                    if step.question is None:
-                        tool_results.append(step.result)
-                    else:
-                        show_question(step.question)
-                        assistant_msg["question_pending"] = False
-                        answered_calls.add(index)
-                        answer_messages.append(step.result)
-                    continue
-
-            question = step.question if step is not None else None
-            if question is None:
-                if budget_stop is None:
-                    try:
-                        budget.start_tool()
-                    except RuntimeBudgetExceeded as exc:
-                        if journal is not None:
-                            raise
-                        budget_stop = exc
-                if budget_stop is not None:
-                    # The provider still expects a result for each advertised call ID.
-                    if not is_question:
-                        refusal = ToolOutcome(str(budget_stop), "refused")
-                        tool_results.append(result_message(tc_id, tc_name, {}, refusal.text, refusal))
-                    continue
-
-                tc_input, parse_note = parse_tool_arguments(tc_args_raw)
-                invalid = tc_input is None
-                tc_input = tc_input if tc_input is not None else {}
-                await self._emit({
-                    "type": "tool_call", "tool_call_id": tc_id, "tool_name": tc_name, "tool_args": tc_input,
-                    "note": parse_note or ("invalid_args" if invalid else ""),
-                    **({"is_error": True} if invalid else {}),
-                }, trace_message_id=assistant_message_id)
-                if self._ui_enabled():
-                    print()
-                    if invalid:
-                        print_tool_call(f"{self._tool_log_prefix()}> {tc_name}(invalid_args)")
-                    elif tc_name == "Task":
-                        print_tool_call(
-                            f"{self._tool_log_prefix()}> Task: {tc_input.get('description', 'subtask')}"
-                        )
-                    elif tc_name == "Skill":
-                        print_tool_call(
-                            f"{self._tool_log_prefix()}> Loading skill: {tc_input.get('skill', '?')}"
-                        )
-                    else:
-                        display_args = _format_tool_args(tc_input)
-                        print_tool_call(f"{self._tool_log_prefix()}> {tc_name}({display_args})")
-
-                if invalid:
-                    output = (
-                        f"Error: Invalid JSON arguments for tool '{tc_name}': {parse_note}. "
-                        f"raw={tc_args_raw!r}"
-                    )[:50000]
-                    outcome = ToolOutcome(output, "invalid_arguments")
-                elif (
-                    self.repository_rules and tc_name in {"write_file", "edit_file"}
-                    and set(self.repository_rules.sources(tc_name, tc_input)).difference(active_scopes)
-                ):
-                    outcome = ToolOutcome(
-                        "Directory instructions are now in scope. Review them before retrying this edit.",
-                        "refused",
-                    )
-                else:
-                    tool_status_ctx = (
-                        status(f"[bright_black]Running {tc_name}…[/]")
-                        if not is_question and tc_name != "Task" and self.status_enabled and self._ui_enabled()
-                        else nullcontext()
-                    )
-                    durable_opts = {"durable": (journal, step)} if journal is not None else {}
-                    try:
-                        with tool_status_ctx:
-                            async with budget.time_limit():
-                                if is_question:
-                                    outcome = await self._execute_tool_with_hooks(tc_name, tc_input, **durable_opts)
-                                else:
-                                    outcome = await self._execute_interruptible_tool(
-                                        tc_name, tc_input, interrupt_queue, **durable_opts,
-                                    )
-                    except RuntimeBudgetExceeded as exc:
-                        if journal is not None:
-                            raise
-                        budget_stop = exc
-                        status_on_stop = "timeout" if exc.limit == "max_wall_time" else "refused"
-                        outcome = ToolOutcome(str(exc), status_on_stop)
-
-                    if is_question and not outcome.is_error:
-                        question = self._normalize_ask_user_payload(
-                            json.loads(outcome.text), question_id=step.step_id if step is not None else tc_id,
-                        )
-                        question["message_id"] = assistant_message_id
-
-            if question is not None:
-                show_question(question)
-
-                async def receive_answer() -> dict[str, Any]:
-                    if durable_answer is not None and durable_answer["question_id"] == question["question_id"]:
-                        return self._normalize_ask_user_answer(durable_answer, question=question)
-                    question_event: dict[str, Any] = {
-                        "type": "ask_user_question",
-                        "message_id": assistant_message_id,
-                        "parent_user_message_id": parent_user_message_id,
-                        **question,
-                    }
-                    if usage:
-                        question_event["usage"] = dict(usage)
-                    if compaction_context_usage:
-                        question_event["context_usage"] = dict(compaction_context_usage)
-                        question_event["context_compacted"] = True
-                    if journal is not None:
-                        question_event["data"] = {"durable_run_id": journal.run_id}
-                    await self._emit(question_event)
-                    return await self._resolve_ask_user_answer(question)
-
-                with budget.pause():
-                    answer = await journal.wait(step, "user_question", receive_answer, question=question) if (
-                        journal is not None
-                    ) else await receive_answer()
-                assistant_msg["question_pending"] = False
-                answer_message = {
-                    "role": "user",
-                    "content": answer["answer_text"],
-                    "message_id": self._new_message_id(),
-                    "answer_to_question_id": question["question_id"],
-                    "selected_option_value": answer["selected_option_value"],
-                }
-                if journal is not None:
-                    journal.finish_step(step, answer_message)
-                    answered_calls.add(index)
-                    answer_messages.append(answer_message)
-                else:
-                    messages.append(answer_message)
-                await self._emit({
-                    "type": "ask_user_answer_received",
-                    "question_id": question["question_id"],
-                    "answer_text": answer["answer_text"],
-                    "selected_option_value": answer["selected_option_value"],
-                }, trace_message_id=answer_message["message_id"])
-                continue
-
-            output = outcome.text
-            if not invalid and parse_note and outcome.artifact_id is None and outcome.artifact_eligible:
-                output = f"Warning: {parse_note}\n{output}"
-            result = result_message(tc_id, tc_name, tc_input, output, outcome)
-            if journal is not None:
-                journal.finish_step(step, result, artifact_id=outcome.artifact_id,
-                                    error=(outcome.hook_error or outcome.text) if outcome.is_error else None)
+        async def report_call(invocation: ToolInvocation) -> None:
+            call, args = invocation.call, invocation.arguments
             await self._emit({
-                "type": "tool_result", "tool_call_id": tc_id, "tool_name": tc_name, "tool_args": tc_input,
-                "message_id": result["message_id"],
-                "tool_output": output, **outcome.metadata(), **({"note": parse_note or ""} if not invalid else {}),
+                "type": "tool_call", "tool_call_id": call.id, "tool_name": call.name, "tool_args": args,
+                "note": invocation.parse_note or ("invalid_args" if invocation.invalid else ""),
+                **({"is_error": True} if invocation.invalid else {}),
+            }, trace_message_id=assistant_message_id)
+            if self._ui_enabled():
+                print()
+                prefix = self._tool_log_prefix()
+                if invocation.invalid:
+                    print_tool_call(f"{prefix}> {call.name}(invalid_args)")
+                elif call.name == "Task":
+                    print_tool_call(f"{prefix}> Task: {args.get('description', 'subtask')}")
+                elif call.name == "Skill":
+                    print_tool_call(f"{prefix}> Loading skill: {args.get('skill', '?')}")
+                else:
+                    print_tool_call(f"{prefix}> {call.name}({_format_tool_args(args)})")
+
+        async def execute(invocation: ToolInvocation) -> ToolOutcome:
+            call, args = invocation.call, invocation.arguments
+            if invocation.invalid:
+                output = (
+                    f"Error: Invalid JSON arguments for tool '{call.name}': {invocation.parse_note}. "
+                    f"raw={call.arguments!r}"
+                )[:50000]
+                return ToolOutcome(output, "invalid_arguments")
+            if (
+                self.repository_rules and call.name in {"write_file", "edit_file"}
+                and set(self.repository_rules.sources(call.name, args)).difference(active_scopes)
+            ):
+                return ToolOutcome(
+                    "Directory instructions are now in scope. Review them before retrying this edit.",
+                    "refused",
+                )
+            tool_status_ctx = (
+                status(f"[bright_black]Running {call.name}…[/]")
+                if not invocation.is_question and call.name != "Task" and self.status_enabled and self._ui_enabled()
+                else nullcontext()
+            )
+            durable_opts = {"durable": invocation.durable} if invocation.durable is not None else {}
+            with tool_status_ctx:
+                async with budget.time_limit():
+                    if invocation.is_question:
+                        return await self._execute_tool_with_hooks(call.name, args, **durable_opts)
+                    return await self._execute_interruptible_tool(
+                        call.name, args, interrupt_queue, **durable_opts,
+                    )
+
+        async def report_result(invocation: ToolInvocation, result: dict[str, Any], outcome: ToolOutcome) -> None:
+            call = invocation.call
+            await self._emit({
+                "type": "tool_result", "tool_call_id": call.id, "tool_name": call.name,
+                "tool_args": invocation.arguments, "message_id": result["message_id"],
+                "tool_output": result["content"], **outcome.metadata(),
+                **({"note": invocation.parse_note or ""} if not invocation.invalid else {}),
             }, trace_message_id=result["message_id"])
-            if tc_name == "TodoWrite" and outcome.status == "success":
+            if call.name == "TodoWrite" and outcome.status == "success":
                 await self._emit_todo_snapshot()
             if self._ui_enabled():
-                print_tool_output(self._tool_output_name(tc_name), output)
-            if not is_question or budget_stop is None:
-                tool_results.append(result)
+                print_tool_output(self._tool_output_name(call.name), result["content"])
 
-        if not assistant_msg_appended:
-            messages.append(assistant_msg)
-        if journal is not None:
-            assistant_msg.pop("tool_calls", None)
-            model_calls = [
-                {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
-                for index, (call_id, name, arguments) in enumerate(calls) if index not in answered_calls
-            ]
-            if model_calls:
-                assistant_msg["tool_calls"] = model_calls
-        # Keep tool responses adjacent to the assistant call batch on the wire.
-        messages.extend(tool_results)
-        messages.extend(answer_messages)
-        if budget_stop is not None:
-            raise budget_stop
+        async def receive_answer(question: dict[str, Any]) -> dict[str, Any]:
+            if durable_answer is not None and durable_answer["question_id"] == question["question_id"]:
+                return self._normalize_ask_user_answer(durable_answer, question=question)
+            question_event: dict[str, Any] = {
+                "type": "ask_user_question",
+                "message_id": assistant_message_id,
+                "parent_user_message_id": assistant["parent_user_message_id"],
+                **question,
+            }
+            if usage := assistant.get("usage"):
+                question_event["usage"] = dict(usage)
+            if context_usage := assistant.get("context_usage"):
+                question_event["context_usage"] = dict(context_usage)
+                question_event["context_compacted"] = True
+            if journal is not None:
+                question_event["data"] = {"durable_run_id": journal.run_id}
+            await self._emit(question_event)
+            return await self._resolve_ask_user_answer(question)
+
+        async def report_answer(answer: dict[str, Any]) -> None:
+            await self._emit({
+                "type": "ask_user_answer_received",
+                "question_id": answer["answer_to_question_id"],
+                "answer_text": answer["content"],
+                "selected_option_value": answer["selected_option_value"],
+            }, trace_message_id=answer["message_id"])
+
+        await batch.run(
+            messages, budget,
+            new_message_id=self._new_message_id,
+            report_call=report_call, execute=execute, report_result=report_result,
+            receive_answer=receive_answer, report_answer=report_answer, publish_messages=publish_messages,
+        )
 
     async def start_session(self) -> None:
         """Start the agent session."""

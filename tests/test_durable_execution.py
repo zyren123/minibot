@@ -29,7 +29,7 @@ def lines(path):
     return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
 
-def bot_for(root, *, approvals=False, session_id="recovery", config=None, **kwargs):
+def bot_for(root, *, approvals=False, session_id="recovery", config=None, durable=True, **kwargs):
     if config is None:
         config = Config(
             workdir=root, app_home=root / "home",
@@ -44,7 +44,7 @@ def bot_for(root, *, approvals=False, session_id="recovery", config=None, **kwar
         append_line(root / "effects.txt", label)
         return label if label != "first" else label + " 日志" * 20_000
 
-    return Minibot(config=config, session_id=session_id, tools=[effect], durable_execution=True, **kwargs)
+    return Minibot(config=config, session_id=session_id, tools=[effect], durable_execution=durable, **kwargs)
 
 
 def call(name, arguments, *, call_id="duplicate-provider-id"):
@@ -272,6 +272,181 @@ async def test_ask_user_survives_reopen_and_keeps_rest_of_batch(tmp_path):
     model_request = json.loads(lines(tmp_path / "model.jsonl")[-1])
     assert [message["role"] for message in model_request] == ["user", "assistant", "tool", "user"]
     assert model_request[1]["tool_calls"][0]["function"]["name"] == "effect"
+
+
+def use_mixed_batch_model(bot, requests, *, last_call=None):
+    async def create(**kwargs):
+        if kwargs.get("stream"):
+            raise RuntimeError("Test provider uses non-streaming output")
+        requests.append(json.loads(json.dumps(kwargs["messages"])))
+        if len(requests) == 1:
+            return response(
+                call("effect", {"label": "before"}, call_id="before"),
+                call("askuserquestion", {"prompt": "Choose a value"}, call_id="question"),
+                last_call or call("effect", {"label": "after"}, call_id="after"),
+            )
+        return response()
+
+    bot.agent.client._async_client.chat.completions.create = create
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["chat", "stream", "reopen"])
+async def test_mixed_question_batch_provider_order_and_effects(tmp_path, mode):
+    answer = "Antwort 東京"
+    bot = bot_for(tmp_path, durable=mode == "reopen")
+    requests = []
+    use_mixed_batch_model(bot, requests)
+
+    if mode == "chat":
+        async def answer_question(question):
+            assert question["question_id"] == "question"
+            assert lines(tmp_path / "effects.txt") == ["before"]
+            return {"answer_text": answer}
+
+        bot.agent.ask_user_handler = answer_question
+        await bot.chat("Ask while working")
+    else:
+        events = []
+        async for event in bot.stream("Ask while working", stop_on_ask_user_question=mode == "reopen"):
+            events.append(event)
+            if event["type"] == "ask_user_question":
+                assert lines(tmp_path / "effects.txt") == ["before"]
+                if mode == "stream":
+                    await bot.submit_user_answer(question_id=event["question_id"], answer_text=answer)
+        [question] = [event for event in events if event["type"] == "ask_user_question"]
+        if mode == "reopen":
+            [run] = bot.list_runs(incomplete_only=True)
+            assert (run.status, run.wait_reason) == ("waiting", "user_question")
+            steps_before = bot.list_run_steps(run.run_id)
+            assert [step.status for step in steps_before] == ["completed", "waiting", "planned"]
+            bot = bot_for(tmp_path)
+            use_mixed_batch_model(bot, requests)
+            events.extend([event async for event in bot.resume_pending_question_stream(
+                durable_run_id=run.run_id, question_id=question["question_id"], answer_text=answer,
+            )])
+            assert [step.step_id for step in bot.list_run_steps(run.run_id)] == [
+                step.step_id for step in steps_before
+            ]
+
+        assert [event["type"] for event in events if event["type"] in {
+            "assistant_end", "tool_call", "tool_result", "ask_user_question", "ask_user_answer_received",
+        }] == [
+            "assistant_end", "tool_call", "tool_result", "tool_call", "ask_user_question",
+            "ask_user_answer_received", "tool_call", "tool_result", "assistant_end",
+        ]
+
+    assert lines(tmp_path / "effects.txt") == ["before", "after"]
+    assert len(requests) == 2
+
+    def assert_batch(messages, answer_id):
+        assert [message["role"] for message in messages] == ["user", "assistant", "tool", "tool", "user"]
+        assert [call["id"] for call in messages[1]["tool_calls"]] == ["before", "after"]
+        assert [result["tool_call_id"] for result in messages[2:4]] == ["before", "after"]
+        assert [(message["content"], message["answer_to_question_id"])
+                for message in messages if message.get("answer_to_question_id")] == [(answer, answer_id)]
+
+    answer_id = question["question_id"] if mode != "chat" else "question"
+    assert_batch(requests[-1][1:], answer_id)
+    reopened = bot_for(tmp_path, durable=mode == "reopen")
+    use_mixed_batch_model(reopened, requests)
+    await reopened.chat("Next turn")
+    assert_batch(requests[-1][1:-2], answer_id)
+    assert lines(tmp_path / "effects.txt") == ["before", "after"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_question_batch_reopens_with_ordered_model_history(tmp_path):
+    session_path = tmp_path / "sessions" / "2026" / "06" / "03" / "recovery.jsonl"
+    session_path.parent.mkdir(parents=True)
+    transcript = [
+        {"role": "user", "message_id": "covered", "content": "Previous turn"},
+        {"role": "user", "message_id": "first", "content": "Ask while working"},
+        {
+            "role": "assistant", "message_id": "batch", "parent_user_message_id": "first",
+            "content": "继续？", "interaction_type": "askuserquestion", "question_id": "question",
+            "question_pending": False,
+            "tool_calls": [
+                call("effect", {"label": "before"}, call_id="before"),
+                call("effect", {"label": "after"}, call_id="after"),
+            ],
+        },
+        {"role": "user", "message_id": "answer", "content": "继续", "answer_to_question_id": "question"},
+        {
+            "role": "tool", "message_id": "first-result", "parent_user_message_id": "first",
+            "tool_call_id": "before", "content": "before",
+        },
+        {
+            "role": "tool", "message_id": "second-result", "parent_user_message_id": "first",
+            "tool_call_id": "after", "content": "after",
+        },
+        {
+            "role": "assistant", "message_id": "checkpoint", "is_compaction": True, "content": "Summary",
+            "compaction": {
+                "version": 1, "covered_through_message_id": "covered", "first_retained_message_id": "first",
+                "after_message_id": "second-result", "trigger": "estimate",
+                "tokens_before": 9000, "tokens_after": 2000,
+            },
+        },
+    ]
+    raw = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in transcript)
+    session_path.write_text(raw, encoding="utf-8")
+
+    reopened = bot_for(tmp_path, durable=False)
+    assert reopened._session_manager.load_transcript(reopened.session_id) == transcript
+    assert reopened.messages == [transcript[-1], *transcript[1:-1]]
+    assert session_path.read_text(encoding="utf-8") == raw
+    requests = []
+
+    async def complete(**kwargs):
+        requests.append(kwargs["messages"])
+        return response()
+
+    reopened.agent.client._async_client.chat.completions.create = complete
+    await reopened.chat("Next turn")
+    [messages] = requests
+    assert [message["message_id"] for message in messages[1:-1]] == [
+        "checkpoint", "first", "batch", "first-result", "second-result", "answer",
+    ]
+    assert messages[-2]["content"] == "继续"
+    assert session_path.read_text(encoding="utf-8").startswith(raw)
+
+
+@pytest.mark.asyncio
+async def test_live_question_answer_persists_when_later_tool_is_interrupted(tmp_path):
+    bot = bot_for(tmp_path, durable=False)
+    bot.config.tool_permissions = ToolPermissionsConfig(mode="manual", default="allow", rules={"block": "ask"})
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def block() -> str:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    bot.register_tool(block)
+    requests = []
+    use_mixed_batch_model(bot, requests, last_call=call("block", {}, call_id="after"))
+    async with asyncio.timeout(5):
+        async for event in bot.stream("Ask while working"):
+            if event["type"] == "ask_user_question":
+                await bot.submit_user_answer(question_id=event["question_id"], answer_text="回答")
+            elif event["type"] == "ask_user_answer_received":
+                persisted = bot._session_manager.load_transcript(bot.session_id)
+                assert [message["content"] for message in persisted if message.get("answer_to_question_id")] == ["回答"]
+            elif event["type"] == "tool_approval_request":
+                bot.submit_tool_approval(event["approval_id"], True)
+                await started.wait()
+                bot.cancel()
+
+    reopened = bot_for(tmp_path, durable=False)
+    assert [message["content"] for message in reopened.messages if message.get("answer_to_question_id")] == ["回答"]
+    assert not any(message.get("question_pending") for message in reopened.messages)
+    assert stopped.is_set()
+    assert lines(tmp_path / "effects.txt") == ["before"]
+    assert len(requests) == 1
 
 
 @pytest.mark.asyncio

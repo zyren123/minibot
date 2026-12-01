@@ -90,17 +90,56 @@ class SessionStore:
         positions = {
             message["message_id"]: index for index, message in enumerate(previous) if message.get("message_id")
         }
+        result_anchors = self._tool_results_before_saved_answers(messages, previous, positions)
+        insertions: dict[str, list[dict]] = {}
         for message in messages:
             message_id = message.get("message_id")
             if not message_id:
                 continue
-            if message_id not in positions:
+            if message_id in result_anchors:
+                insertions.setdefault(result_anchors[message_id], []).append(message)
+            elif message_id not in positions:
                 positions[message_id] = len(previous)
                 previous.append(message)
             elif message.get("interaction_type") == "askuserquestion":
                 index = positions[message_id]
                 previous[index] = {**previous[index], **message}
+        if insertions:
+            previous = [
+                message
+                for existing in previous
+                for message in (*insertions.get(existing.get("message_id"), ()), existing)
+            ]
         self._write_jsonl_atomic(path, previous)
+
+    @staticmethod
+    def _tool_results_before_saved_answers(
+        messages: list[dict], previous: list[dict], positions: dict[str, int],
+    ) -> dict[str, str]:
+        anchors: dict[str, str] = {}
+        pending_results: list[str] = []
+        answer_id = None
+        for message in reversed(messages):
+            message_id = message.get("message_id")
+            responds_to = message.get("answer_to_question_id")
+            role = message.get("role")
+            if role == "user" and responds_to:
+                if message_id in positions and previous[positions[message_id]].get("answer_to_question_id") == responds_to:
+                    answer_id = message_id
+            elif role == "tool":
+                if answer_id is not None and message_id and message_id not in positions:
+                    pending_results.append(message_id)
+            else:
+                if (
+                    answer_id is not None
+                    and message.get("interaction_type") == "askuserquestion"
+                    and message_id in positions
+                    and positions[message_id] < positions[answer_id]
+                ):
+                    anchors.update(dict.fromkeys(pending_results, answer_id))
+                pending_results.clear()
+                answer_id = None
+        return anchors
 
     @staticmethod
     def _write_jsonl_atomic(path: Path, messages: list[dict]) -> None:

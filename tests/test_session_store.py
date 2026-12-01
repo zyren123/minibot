@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from src.minibot.core.model_context import prepare_model_request
 from src.minibot.session.store import SessionStore, PREVIEW_MAX_LEN
 
 
@@ -78,6 +79,76 @@ def test_runtime_sidecar_round_trip(store: SessionStore, monkeypatch: pytest.Mon
     store.save_runtime_state("sess-1", payload)
 
     assert store.load_runtime_state("sess-1") == payload
+
+
+def test_projection_inserts_tool_results_before_saved_answers(store: SessionStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    read_text = Path.read_text
+    named_temporary_file = tempfile.NamedTemporaryFile
+
+    def read_utf8(path, *args, **kwargs):
+        assert kwargs.get("encoding") == "utf-8"
+        return read_text(path, *args, **kwargs)
+
+    def write_utf8(*args, **kwargs):
+        assert kwargs.get("encoding") == "utf-8"
+        return named_temporary_file(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_utf8)
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", write_utf8)
+    earlier = {"role": "user", "message_id": "earlier", "content": "Run"}
+    assistant = {
+        "role": "assistant", "message_id": "assistant", "content": "继续？",
+        "interaction_type": "askuserquestion", "question_id": "question", "question_pending": False,
+    }
+    answer = {"role": "user", "message_id": "answer", "content": "是", "answer_to_question_id": "question"}
+    results = [
+        {"role": "tool", "message_id": "before", "tool_call_id": "before", "content": "前"},
+        {"role": "tool", "message_id": "after", "tool_call_id": "after", "content": "后"},
+    ]
+    later = {"role": "assistant", "message_id": "later", "content": "Done"}
+    marker = {"role": "assistant", "message_id": "marker", "content": "Summary", "is_compaction": True}
+    store.overwrite("question", [earlier, assistant, answer, later])
+
+    snapshot = [marker, assistant, *results, answer, later]
+    store.project_durable_messages("question", snapshot)
+    store.project_durable_messages("question", snapshot)
+
+    assert store.load_transcript("question") == [earlier, assistant, *results, answer, later, marker]
+
+
+@pytest.mark.parametrize(
+    ("call_ids", "answer_ids", "result_ids"),
+    [
+        pytest.param(["one", "two"], ["question"], ["one"], id="partial"),
+        pytest.param(["one", "two"], ["question"], ["two", "one"], id="wrong-order"),
+        pytest.param(["one", "one"], ["question"], ["one", "one"], id="duplicate-call"),
+        pytest.param(["one"], ["unrelated"], ["one"], id="unlinked-answer"),
+        pytest.param(["one"], ["question", "unrelated"], ["one"], id="extra-answer"),
+        pytest.param(["one"], ["question"], ["one", "two"], id="extra-result"),
+        pytest.param([None], ["question"], ["tool-call-1"], id="generated-id-is-not-advertised"),
+    ],
+)
+def test_model_request_keeps_partial_and_ambiguous_question_batches(
+    store: SessionStore, call_ids, answer_ids, result_ids,
+) -> None:
+    assistant = {
+        "role": "assistant", "message_id": "assistant", "content": "Continue?",
+        "interaction_type": "askuserquestion", "question_id": "question", "question_pending": False,
+        "tool_calls": [{"id": call_id, "name": "work", "arguments": "{}"} for call_id in call_ids],
+    }
+    answers = [
+        {"role": "user", "message_id": f"answer-{index}", "content": "Yes", "answer_to_question_id": answer_id}
+        for index, answer_id in enumerate(answer_ids)
+    ]
+    results = [
+        {"role": "tool", "message_id": f"result-{index}", "content": "Done", "tool_call_id": result_id}
+        for index, result_id in enumerate(result_ids)
+    ]
+    store.overwrite("question", [assistant, *answers, *results])
+
+    history = store.load("question")
+    request = prepare_model_request(history, "", None, 100, window_tokens=1000, tool_output_chars=100)
+    assert request.messages == store.load_transcript("question")
 
 
 def test_update_message_rewrites_matching_message(store: SessionStore) -> None:

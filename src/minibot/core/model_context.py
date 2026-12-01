@@ -5,6 +5,7 @@ import json
 from typing import Any
 
 from ..session.compaction import active_compaction_id, message_id
+from ..session.messages import order_legacy_question_batches
 
 
 class ContextWindowExceeded(RuntimeError):
@@ -109,7 +110,7 @@ def prepare_model_request(
     trim_history: bool = True,
 ) -> ModelRequest:
     """Bound a request without rewriting its conversation history."""
-    visible = [_limit_tool_output(message, tool_output_chars) for message in messages]
+    visible = [_limit_tool_output(message, tool_output_chars) for message in order_legacy_question_batches(messages)]
     estimate = estimate_payload_tokens((system, visible, tools))
     if estimate + max_tokens <= window_tokens:
         return ModelRequest(visible, estimate, max_tokens)
