@@ -45,7 +45,7 @@ import { countHiddenTurnsBeforeIndex, startsUserTurn } from "./chatHistoryWindow
 import {
   ChatSessionState,
   contextSnapshotFromMessages,
-  editableAssistantMessageIds,
+  chatTurnActions,
   type ChatBot,
   type ChatRun,
   type ChatSelection,
@@ -327,17 +327,7 @@ export default function ChatView(props: { botId: string; botName?: string }) {
             ? "chat.context.stable"
             : "chat.context.empty";
 
-  const editableAssistantIds = useMemo(() => editableAssistantMessageIds(messages), [messages]);
-  const latestRegeneratableAssistantId = useMemo(() => {
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const message = messages[index];
-      if (startsUserTurn(message)) break;
-      if (message.role !== "assistant") continue;
-      if (!message.message_id || !message.parent_user_message_id) continue;
-      return editableAssistantIds.has(message.message_id) ? message.message_id : null;
-    }
-    return null;
-  }, [editableAssistantIds, messages]);
+  const { editableAssistantIndices, regenerate } = useMemo(() => chatTurnActions(messages), [messages]);
 
   const toolRenderState = useMemo(() => buildToolRenderState(messages), [messages]);
   const activityInvocations = useMemo(() => {
@@ -1386,7 +1376,7 @@ export default function ChatView(props: { botId: string; botName?: string }) {
                 const inlinePendingQuestion =
                   pendingQuestion && messageId && pendingQuestion.message_id === messageId ? pendingQuestion : null;
                 const showAssistantCard = hasVisibleAssistantContent(message) || Boolean(
-                  usage && (assistantInvocations.length === 0 || (!chatBusy && messageId === latestRegeneratableAssistantId)),
+                  usage && (assistantInvocations.length === 0 || (!chatBusy && messageIndex === regenerate?.assistantIndex)),
                 );
                 if (!showAssistantCard && assistantInvocations.length === 0 && !inlinePendingQuestion) {
                   return null;
@@ -1396,9 +1386,9 @@ export default function ChatView(props: { botId: string; botName?: string }) {
                 const showReasoning = Boolean(reasoningText && message.message_id);
                 const actionBusy = Boolean(messageId && messageActionId === messageId);
                 const canRegenerate = Boolean(
-                  messageId && latestRegeneratableAssistantId === messageId && !chatBusy,
+                  messageId && regenerate?.assistantIndex === messageIndex && !chatBusy,
                 );
-                const canDelete = Boolean(messageId && editableAssistantIds.has(messageId) && !chatBusy);
+                const canDelete = Boolean(messageId && editableAssistantIndices.has(messageIndex) && !chatBusy);
                 const reasoningOpen = Boolean(messageId && reasoningOpenById[messageId]);
                 const assistantText = message.content?.trim() ?? "";
                 const interruptedAssistant = message.completion_state === "interrupted";

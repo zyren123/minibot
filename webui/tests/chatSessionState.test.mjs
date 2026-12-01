@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { parseContextCompactionEvent } from "../src/lib/contextCompaction.ts";
-import { ChatSessionState, editableAssistantMessageIds } from "../src/views/chatSessionState.ts";
+import { ChatSessionState, chatTurnActions } from "../src/views/chatSessionState.ts";
+
+function editableIds(messages) {
+  return [...chatTurnActions(messages).editableAssistantIndices].map((index) => messages[index].message_id);
+}
 
 function session() {
   const chat = new ChatSessionState("writer");
@@ -321,8 +326,82 @@ test("a compaction checkpoint stays at its anchor and protects turns crossing it
     { role: "assistant", content: "Done", message_id: "editable", parent_user_message_id: "choice" },
   ];
   chat.acceptSaved(chat.beginLoad(selection), reopened, null, null);
-  assert.deepEqual([...editableAssistantMessageIds(chat.getSnapshot().messages)], ["editable"]);
+  assert.deepEqual(editableIds(chat.getSnapshot().messages), ["editable"]);
   assert.equal(chat.beginRegenerate(selection.bot, "checkpoint"), null);
   assert.equal(chat.beginRegenerate(selection.bot, "after"), null);
   assert.equal(chat.beginRegenerate(selection.bot, "editable").messageId, "editable");
+});
+
+
+function sessionTurnFixture() {
+  const { messages, hints } = JSON.parse(
+    readFileSync(new URL("../../tests/fixtures/session_turns.json", import.meta.url), "utf8"),
+  );
+  return messages.map((message, index) => ({ ...message, turn: hints[index] }));
+}
+
+test("the complete transcript keeps legacy replies editable only after the checkpoint", () => {
+  const transcript = sessionTurnFixture();
+  const chat = session();
+  const { selection } = chat.getSnapshot();
+  chat.acceptSaved(chat.beginLoad(selection), transcript, null, null);
+
+  assert.deepEqual(editableIds(chat.getSnapshot().messages), ["new-reply", "legacy-latest"]);
+  const run = chat.beginRegenerate(selection.bot, "new-reply");
+  assert.equal(run.messageId, "new-reply");
+  assert.deepEqual(chat.getSnapshot().messages, transcript.slice(0, 10));
+  chat.rollbackRegeneration(run);
+  assert.deepEqual(chat.getSnapshot().messages, transcript);
+});
+
+
+test("turn actions use the saved page even while older pages and a local turn are in flight", () => {
+  const transcript = sessionTurnFixture();
+  const chat = session();
+  const { selection } = chat.getSnapshot();
+  const newest = transcript.slice(9);
+  chat.acceptSaved(chat.beginLoad(selection), newest, null, "page-1");
+  const older = chat.beginOlderLoad(selection);
+
+  function actions() {
+    const { messages } = chat.getSnapshot();
+    const { regenerate } = chatTurnActions(messages);
+    return { editable: editableIds(messages), regenerate: regenerate?.messageId };
+  }
+
+  assert.deepEqual(actions(), { editable: ["new-reply", "legacy-latest"], regenerate: "new-reply" });
+  assert.equal(chat.beginRegenerate(selection.bot, "wrong-parent"), null);
+  assert.equal(chat.beginRegenerate(selection.bot, "legacy-latest"), null);
+
+  const run = chat.beginSend(selection.bot);
+  chat.recordSend(run, "Another prompt");
+  assert.deepEqual(actions(), { editable: ["new-reply", "legacy-latest"], regenerate: undefined });
+  chat.applyStreamEvent(run, "draft", {
+    type: "assistant_end", message_id: "live", parent_user_message_id: "local-user", content: "Local reply",
+  });
+  assert.deepEqual(actions(), { editable: ["new-reply", "legacy-latest", "live"], regenerate: "live" });
+
+  assert.equal(chat.acceptOlder(older, transcript.slice(0, 9), null), true);
+  assert.deepEqual(actions(), { editable: ["new-reply", "legacy-latest", "live"], regenerate: "live" });
+  chat.applyStreamEvent(run, "draft", {
+    type: "context_compaction", message_id: "live-checkpoint", content: "New summary",
+    compaction: { ...transcript[8].compaction, after_message_id: "live" },
+  });
+  assert.deepEqual(actions(), { editable: [], regenerate: undefined });
+  chat.finishRun(run);
+
+  assert.equal(chat.replaceDeletedTurn(selection, transcript.slice(0, 9)), true);
+  assert.deepEqual(actions(), { editable: [], regenerate: undefined });
+});
+
+
+test("a later saved parent-bearing row supersedes provisional regeneration and keeps denials row-specific", () => {
+  const messages = [
+    { role: "user", content: "Prompt", message_id: "user", turn: "start" },
+    { role: "assistant", message_id: "reply", parent_user_message_id: "user" },
+    { role: "assistant", message_id: "reply", turn: "read_only", parent_user_message_id: "user" },
+  ];
+  const { editableAssistantIndices, regenerate } = chatTurnActions(messages);
+  assert.deepEqual([...editableAssistantIndices], [1]);
+  assert.equal(regenerate, null);
 });

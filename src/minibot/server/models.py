@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ..config.schema import NovelMemoConnection, WorkspaceMemoryProvider
 from ..session.compaction import CompactionCheckpoint
+from ..session.turns import TurnHint
 from ..tools.result import ToolStatus
 
 
@@ -40,6 +41,7 @@ class MessageResponse(BaseModel):
     compaction: CompactionCheckpoint | None = None
     parent_user_message_id: str | None = None
     answer_to_question_id: str | None = None
+    turn: TurnHint | None = None
     completion_state: str | None = None
     reasoning: str | None = None
     usage: UsageResponse | None = None

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from bisect import bisect_right
 from contextlib import contextmanager
 import copy
 from functools import partial
@@ -30,6 +29,7 @@ from ..mcp.manager import MCPManager
 from ..sdk import Minibot
 from ..sdk._pending_questions import PendingQuestions
 from ..session.manager import SessionManager
+from ..session.turns import TranscriptTurns
 from ..skills.loader import SkillLoader
 from ..subagents.registry import AgentType
 
@@ -590,10 +590,11 @@ class AgentManager:
         if not session_mgr.exists(session_id):
             raise KeyError(session_id)
         messages = session_mgr.load_transcript(session_id)
+        turns = TranscriptTurns(messages)
         next_before = None
+        page_start, page_end = 0, len(messages)
         if (limit is not None or before is not None) and messages:
-            starts = self._turn_start_indices(messages) or [0]
-            starts[0] = 0
+            starts = turns.page_starts
 
             def cursor(index: int) -> str:
                 offset = starts[index]
@@ -610,13 +611,13 @@ class AgentManager:
             start = max(0, stop - (limit if limit is not None else 20))
             if start:
                 next_before = cursor(start)
-            end = starts[stop] if stop < len(starts) else len(messages)
-            messages = messages[starts[start]:end]
+            page_start = starts[start]
+            page_end = starts[stop] if stop < len(starts) else len(messages)
         elif before is not None:
             raise ValueError("Invalid session history cursor")
         return {
             "session_id": session_id,
-            "messages": self._serialize_messages(messages),
+            "messages": self._serialize_messages(turns, page_start, page_end),
             "next_before": next_before,
         }
 
@@ -803,19 +804,19 @@ class AgentManager:
             raise ValueError("Session not found")
         with self._guard_session_edit(bot_id, session_id, session_mgr):
             messages = session_mgr.load_transcript(session_id)
-            start, end = self._assistant_turn_bounds(messages, message_id)
+            turn = TranscriptTurns(messages).action_turn(message_id)
             deleted_message_ids = [
                 str(item.get("message_id"))
-                for item in messages[start:end]
+                for item in messages[turn.start:turn.end]
                 if isinstance(item.get("message_id"), str) and str(item.get("message_id")).strip()
             ]
-            remaining = messages[:start] + messages[end:]
+            remaining = messages[:turn.start] + messages[turn.end:]
             session_mgr.overwrite(session_id, remaining)
             session_mgr.delete_runtime_state(session_id)
         self._clear_session_cache(bot_id, session_id, preserve_lock=True)
         return {
             "session_id": session_id,
-            "messages": self._serialize_messages(remaining),
+            "messages": self._serialize_messages(TranscriptTurns(remaining)),
             "deleted_message_ids": deleted_message_ids,
         }
 
@@ -825,16 +826,9 @@ class AgentManager:
             raise ValueError("Session not found")
         with self._guard_session_edit(bot_id, session_id, session_mgr):
             messages = session_mgr.load_transcript(session_id)
-            start, end = self._assistant_turn_bounds(messages, message_id)
-            if end != len(messages):
-                raise ValueError("Only the latest assistant turn can be regenerated")
-            user_message = messages[start]
-            prompt = str(user_message.get("content") or "").strip()
-            if not prompt:
-                raise ValueError("Cannot regenerate an empty user message")
-
-            preserved = messages[:start]
-            session_mgr.overwrite(session_id, preserved)
+            turn = TranscriptTurns(messages).action_turn(message_id, regenerate=True)
+            prompt = str(messages[turn.start].get("content") or "").strip()
+            session_mgr.overwrite(session_id, messages[:turn.start])
             session_mgr.delete_runtime_state(session_id)
         self._clear_session_cache(bot_id, session_id, preserve_lock=True)
         return prompt
@@ -1749,10 +1743,13 @@ class AgentManager:
         self._mcp_connected.discard(key)
 
     @classmethod
-    def _serialize_messages(cls, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _serialize_messages(
+        cls, turns: TranscriptTurns, start: int = 0, stop: int | None = None,
+    ) -> list[dict[str, Any]]:
         serialized: list[dict[str, Any]] = []
-        for raw in messages:
+        for raw, hint in turns.rows_with_hints(start, stop):
             item = dict(raw)
+            item["turn"] = hint
             tool_calls = cls._normalize_tool_calls(item.get("tool_calls"))
             if "tool_calls" in item:
                 if tool_calls:
@@ -1803,41 +1800,6 @@ class AgentManager:
                 }
             )
         return normalized
-
-    @staticmethod
-    def _turn_start_indices(messages: list[dict[str, Any]]) -> list[int]:
-        return [
-            index for index, message in enumerate(messages)
-            if message.get("role") == "user" and not message.get("answer_to_question_id")
-        ]
-
-    @classmethod
-    def _assistant_turn_bounds(cls, messages: list[dict[str, Any]], message_id: str) -> tuple[int, int]:
-        assistant_index = next((i for i, item in enumerate(messages) if item.get("message_id") == message_id), -1)
-        if assistant_index < 0:
-            raise ValueError("Message not found")
-
-        assistant = messages[assistant_index]
-        if assistant.get("role") != "assistant" or assistant.get("is_compaction"):
-            raise ValueError("Only assistant messages support this action")
-
-        starts = cls._turn_start_indices(messages)
-        position = bisect_right(starts, assistant_index)
-        if not position:
-            raise ValueError("Could not find the user message for this assistant turn")
-        start = starts[position - 1]
-        end = starts[position] if position < len(starts) else len(messages)
-        parent_id = assistant.get("parent_user_message_id")
-        if parent_id:
-            parent_index = next((
-                index for index in range(assistant_index - 1, -1, -1)
-                if messages[index].get("role") == "user" and messages[index].get("message_id") == parent_id
-            ), start)
-            if parent_index < start:
-                raise ValueError("Message turn is invalid")
-        if any(message.get("is_compaction") for message in messages[start:]):
-            raise ValueError("Turns at or before the latest compaction checkpoint are read-only")
-        return start, end
 
     @staticmethod
     def _normalize_usage(value: Any) -> dict[str, int] | None:

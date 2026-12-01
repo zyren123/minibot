@@ -1,0 +1,36 @@
+{
+  "messages": [
+    {"role": "system", "content": "规则"},
+    {"role": "user", "content": "最早的原文"},
+    {"role": "assistant", "message_id": "legacy-reply", "content": "旧回复"},
+    {"role": "user", "message_id": "ask-user", "content": "处理新的记录"},
+    {"role": "assistant", "message_id": "question", "content": "选哪一项？", "parent_user_message_id": "ask-user"},
+    {"role": "tool", "content": "等待确认"},
+    {"role": "user", "message_id": "answer", "content": "蓝色", "answer_to_question_id": "call"},
+    {"role": "assistant", "message_id": "answer-reply", "content": "已处理", "parent_user_message_id": "answer"},
+    {
+      "role": "assistant",
+      "message_id": "checkpoint",
+      "content": "摘要",
+      "is_compaction": true,
+      "compaction": {
+        "version": 1,
+        "covered_through_message_id": "legacy-reply",
+        "first_retained_message_id": "ask-user",
+        "after_message_id": "answer-reply",
+        "trigger": "estimate",
+        "tokens_before": 8000,
+        "tokens_after": 2000
+      }
+    },
+    {"role": "user", "message_id": "new-user", "content": "继续"},
+    {"role": "assistant", "message_id": "wrong-parent", "content": "旧选择", "parent_user_message_id": "answer"},
+    {"role": "assistant", "message_id": "new-reply", "content": "完成", "parent_user_message_id": "new-user"},
+    {"role": "assistant", "message_id": "legacy-latest", "content": "后续消息"},
+    {"role": "assistant", "content": "无 ID"}
+  ],
+  "hints": [
+    null, "start", "read_only", "start", "read_only", null, "answer", "read_only", "read_only",
+    "start", "read_only", "regenerate", "delete", "read_only"
+  ]
+}

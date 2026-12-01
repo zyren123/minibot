@@ -6,6 +6,7 @@ from typing import Any
 
 from ..session.compaction import active_compaction_id, message_id
 from ..session.messages import order_legacy_question_batches
+from ..session.turns import user_turn_starts
 
 
 class ContextWindowExceeded(RuntimeError):
@@ -61,19 +62,12 @@ def _limit_tool_output(message: dict, limit: int) -> dict:
     return {**message, "content": content[:max(0, limit - len(marker))] + marker}
 
 
-def _user_turn_starts(messages: list[dict]) -> list[int]:
-    return [
-        index for index, message in enumerate(messages)
-        if message.get("role") == "user" and not message.get("answer_to_question_id")
-    ]
-
-
 def plan_compaction(
     messages: list[dict], system: str, tools: list[dict] | None, *,
     target_tokens: int, output_tokens: int, tool_output_chars: int,
 ) -> CompactionPlan | None:
     """Find the largest recent whole-turn suffix that leaves room for a summary."""
-    turns = _user_turn_starts(messages)
+    turns = user_turn_starts(messages)
     if not turns or not (after_id := message_id(messages[-1])):
         return None
     capacity = target_tokens - estimate_payload_tokens((system, [], tools))
@@ -116,7 +110,7 @@ def prepare_model_request(
         return ModelRequest(visible, estimate, max_tokens)
 
     # Ask-user answers belong to the same turn as the assistant's question.
-    starts = [0, *(index for index in _user_turn_starts(visible) if index)] if trim_history else [0]
+    starts = [0, *(index for index in user_turn_starts(visible) if index)] if trim_history else [0]
     if len(starts) == 1:
         if estimate >= window_tokens:
             raise ContextWindowExceeded(estimate, window_tokens)

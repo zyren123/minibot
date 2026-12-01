@@ -1,9 +1,10 @@
 import type { Message } from "../lib/types";
 
-type MessageLike = Pick<Message, "role" | "answer_to_question_id">;
+type MessageLike = Pick<Message, "role" | "turn" | "answer_to_question_id">;
 
 export function startsUserTurn(message: MessageLike): boolean {
-  return message.role === "user" && !message.answer_to_question_id;
+  return message.role === "user" &&
+    (message.turn === "start" || (message.turn == null && !message.answer_to_question_id));
 }
 
 export function findHistoryWindowStart(messages: MessageLike[], visibleTurnCount: number) {

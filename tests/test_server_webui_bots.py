@@ -2128,6 +2128,80 @@ def test_bot_subagent_candidates_and_cleanup(client: TestClient, server_env: dic
     assert cfg_after["attached_subagent_bot_ids"] == []
 
 
+@pytest.mark.parametrize("operation", ["delete", "regenerate"])
+def test_complete_transcript_turns_share_model_pages_and_actions(client, server_env, monkeypatch, operation):
+    import json
+
+    from src.minibot.core.model_context import estimate_payload_tokens, prepare_model_request
+    from src.minibot.server.manager import AgentManager
+
+    fixture = json.loads((Path(__file__).parent / "fixtures" / "session_turns.json").read_text(encoding="utf-8"))
+    transcript = fixture["messages"]
+    session_id = client.post("/api/sessions").json()["session_id"]
+    sessions = SessionManager(server_env["home"] / "sessions")
+    sessions.overwrite(session_id, transcript)
+
+    def ids(messages):
+        return [message.get("message_id") for message in messages]
+
+    latest_turn = ["new-user", "wrong-parent", "new-reply", "legacy-latest", None]
+    ask_turn = ["ask-user", "question", None, "answer", "answer-reply"]
+    visible = sessions.load(session_id)
+    assert ids(visible) == ["checkpoint", *ask_turn, *latest_turn]
+    answer_index = ids(visible).index("answer")
+    partial_ask_turn = [visible[0], *visible[answer_index:]]
+    request = prepare_model_request(
+        visible, "Rules", None, 16,
+        window_tokens=estimate_payload_tokens(("Rules", partial_ask_turn, None)) + 16,
+        tool_output_chars=1000,
+    )
+    assert ids(request.messages) == ["checkpoint", *latest_turn]
+
+    uri = f"/api/bots/default/sessions/{session_id}"
+    newest = client.get(uri, params={"limit": 1}).json()
+    assert ids(newest["messages"]) == latest_turn
+    middle = client.get(uri, params={"limit": 1, "before": newest["next_before"]}).json()
+    assert ids(middle["messages"]) == [*ask_turn, "checkpoint"]
+    oldest = client.get(uri, params={"limit": 1, "before": middle["next_before"]}).json()
+    assert ids(oldest["messages"]) == [None, None, "legacy-reply"]
+    assert oldest["next_before"] is None
+    full_page = oldest["messages"] + middle["messages"] + newest["messages"]
+    assert [message["turn"] for message in full_page] == fixture["hints"]
+
+    for message_id in ("question", "answer-reply", "legacy-reply"):
+        assert client.delete(f"{uri}/messages/{message_id}").json()["detail"] == (
+            "Turns at or before the latest compaction checkpoint are read-only"
+        )
+    wrong_parent = f"{uri}/messages/wrong-parent"
+    assert client.delete(wrong_parent).json()["detail"] == "Message turn is invalid"
+    assert client.post(f"{wrong_parent}/regenerate").json()["detail"] == "Message turn is invalid"
+
+    async def get_bot(self, bot_id, sid):
+        class FakeBot:
+            async def chat(self, prompt, *, session_id):
+                assert prompt == "继续"
+                sessions.append_message(session_id, {"role": "user", "content": prompt, "message_id": "retry"})
+
+        assert (bot_id, sid) == ("default", session_id)
+        return FakeBot()
+
+    monkeypatch.setattr(AgentManager, "get_bot", get_bot)
+    if operation == "delete":
+        response = client.delete(f"{uri}/messages/new-reply")
+        expected = ids(transcript[:9])
+        assert response.json()["deleted_message_ids"] == latest_turn[:-1]
+    else:
+        response = client.post(f"{uri}/messages/legacy-latest/regenerate")
+        expected = [*ids(transcript[:9]), "retry"]
+    assert response.status_code == 200, response.text
+    returned = response.json()["messages"]
+    assert ids(returned) == expected
+    assert ids(sessions.load_transcript(session_id)) == expected
+    assert [message["turn"] for message in returned] == (
+        fixture["hints"][:9] + (["start"] if operation == "regenerate" else [])
+    )
+
+
 def test_session_history_pages_keep_whole_turns_after_compaction(client, server_env, monkeypatch):
     session_id = client.post("/api/sessions").json()["session_id"]
     sessions = SessionManager(server_env["home"] / "sessions")
@@ -2162,6 +2236,7 @@ def test_session_history_pages_keep_whole_turns_after_compaction(client, server_
     assert [message["message_id"] for message in older["messages"]] == [None, "first", "ask", "tool", "answer", "reply", "summary"]
     assert older["messages"][1]["content"] == "查看原始记录"
     assert older["messages"][4]["answer_to_question_id"] == "call"
+    assert older["messages"][4]["turn"] == "answer"
     assert older["next_before"] is None
     assert len(client.get(uri).json()["messages"]) == 10
     assert [message["message_id"] for message in sessions.load(session_id)] == ["summary", "latest", "latest-reply", "new"]

@@ -162,6 +162,7 @@ export type Message = {
   is_compaction?: boolean | null;
   compaction?: ContextCompaction | null;
   answer_to_question_id?: string | null;
+  turn?: "start" | "answer" | "read_only" | "delete" | "regenerate" | null;
   parent_user_message_id?: string | null;
   completion_state?: "complete" | "interrupted" | null;
   reasoning?: string | null;

@@ -67,75 +67,41 @@ function emptySelection(bot: ChatBot, sessionId: string | null) {
   };
 }
 
-function findAssistantTurnBounds(messages: Message[], messageId: string) {
-  const assistantIndex = messages.findIndex((item) => item.message_id === messageId);
-  if (assistantIndex < 0) return null;
+export function chatTurnActions(messages: Message[]) {
+  const editableAssistantIndices = new Set<number>();
+  const userPositions = new Map<string, number>();
+  let userIndex: number | null = null;
+  let regenerate: { messageId: string; userIndex: number; assistantIndex: number } | null = null;
 
-  const assistantMessage = messages[assistantIndex];
-  if (assistantMessage.role !== "assistant" || assistantMessage.is_compaction) return null;
-
-  let userIndex = -1;
-  const parentUserMessageId = assistantMessage.parent_user_message_id?.trim();
-  if (parentUserMessageId) {
-    for (let index = assistantIndex; index >= 0; index -= 1) {
-      const candidate = messages[index];
-      if (!startsUserTurn(candidate)) continue;
-      if (candidate.message_id === parentUserMessageId) {
-        userIndex = index;
-        break;
-      }
-    }
-  }
-
-  if (userIndex < 0) {
-    for (let index = assistantIndex; index >= 0; index -= 1) {
-      if (startsUserTurn(messages[index])) {
-        userIndex = index;
-        break;
-      }
-    }
-  }
-
-  if (userIndex < 0) return null;
-
-  let turnEnd = messages.length;
-  for (let index = userIndex + 1; index < messages.length; index += 1) {
-    if (startsUserTurn(messages[index])) {
-      turnEnd = index;
-      break;
-    }
-  }
-
-  if (assistantIndex >= turnEnd) return null;
-  return { userIndex, turnEnd };
-}
-
-export function editableAssistantMessageIds(messages: Message[]): Set<string> {
-  const editable = new Set<string>();
-  const knownUserIds = new Set<string>();
-  const turnUserIds = new Set<string>();
-  let inEditableTurn = false;
-  for (const message of messages) {
+  for (const [index, message] of messages.entries()) {
     if (message.is_compaction) {
-      editable.clear();
-      turnUserIds.clear();
-      inEditableTurn = false;
+      editableAssistantIndices.clear();
+      userIndex = null;
+      regenerate = null;
     } else if (message.role === "user") {
       if (startsUserTurn(message)) {
-        turnUserIds.clear();
-        inEditableTurn = true;
+        userIndex = index;
+        regenerate = null;
       }
-      if (message.message_id) {
-        knownUserIds.add(message.message_id);
-        turnUserIds.add(message.message_id);
+      if (message.message_id) userPositions.set(message.message_id, index);
+    } else if (message.role === "assistant" && message.message_id && userIndex !== null) {
+      const parentId = message.parent_user_message_id;
+      let editable: boolean;
+      let canRegenerate: boolean;
+      if (message.turn != null) {
+        canRegenerate = message.turn === "regenerate";
+        editable = canRegenerate || message.turn === "delete";
+      } else {
+        const parentIndex = parentId ? userPositions.get(parentId) : undefined;
+        editable = parentIndex === undefined || parentIndex >= userIndex;
+        canRegenerate = editable && Boolean(parentId);
       }
-    } else if (message.role === "assistant" && message.message_id && inEditableTurn &&
-        (!message.parent_user_message_id || !knownUserIds.has(message.parent_user_message_id) ||
-          turnUserIds.has(message.parent_user_message_id))) {
-      editable.add(message.message_id);
+      if (editable) editableAssistantIndices.add(index);
+      if (canRegenerate) regenerate = { messageId: message.message_id, userIndex, assistantIndex: index };
+      else if (parentId) regenerate = null;
     }
   }
-  return editable;
+  return { editableAssistantIndices, regenerate };
 }
 
 function overlappingPageStart(messages: Message[], page: Message[]): number | null {
@@ -270,12 +236,17 @@ function patchAssistant(
   }
   const current: Message = index < 0 ? { role: "assistant", content: "", reasoning: "" } : messages[index];
   const next = [...messages];
-  next[index < 0 ? next.length : index] = {
+  const updated = {
     ...current,
     message_id: event.message_id ?? current.message_id ?? null,
     parent_user_message_id: event.parent_user_message_id ?? current.parent_user_message_id ?? null,
     ...update(current),
   };
+  if (updated.message_id !== current.message_id ||
+      updated.parent_user_message_id !== (current.parent_user_message_id ?? null)) {
+    delete updated.turn;
+  }
+  next[index < 0 ? next.length : index] = updated;
   return next;
 }
 
@@ -669,11 +640,10 @@ export class ChatSessionState {
     const { activeRun, selection, messages } = this.#snapshot;
     const sessionId = selection.sessionId;
     if (!this.ownsBot(bot) || !sessionId || activeRun) return null;
-    if (!editableAssistantMessageIds(messages).has(messageId)) return null;
-    const bounds = findAssistantTurnBounds(messages, messageId);
-    if (!bounds || bounds.turnEnd !== messages.length) return null;
+    const { regenerate } = chatTurnActions(messages);
+    if (regenerate?.messageId !== messageId) return null;
     const run: RegenerateRun = { kind: "regenerate", bot, sessionId, messageId, previousMessages: messages };
-    const remaining = [...messages.slice(0, bounds.userIndex + 1), ...messages.slice(bounds.turnEnd)];
+    const remaining = messages.slice(0, regenerate.userIndex + 1);
     this.#beginRun(run, this.#history(remaining));
     return run;
   }
