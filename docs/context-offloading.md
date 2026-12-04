@@ -8,30 +8,11 @@ use the same offloading rules.
 
 ## Configuration
 
-The default settings in the app home at `config/default.yaml` are shown below.
-
-```yaml
-llm:
-  max_tool_output_chars: 16000
-context_offloading:
-  enabled: true
-  threshold_chars: null
-  max_artifact_bytes: 8388608
-```
-
-- `enabled` defaults to `true`. Set it to `false` to restore the previous
-  output limits and remove the retrieval tools.
-- `threshold_chars` is the number of characters a result can contain before
-  MiniBot offloads it. It defaults to `llm.max_tool_output_chars`. A configured
-  threshold can lower that limit.
-- `max_artifact_bytes` is the maximum UTF-8 content size of one artifact. It
-  defaults to 8 MiB and supports values from 1 byte to 64 MiB. Oversized capture
-  or a storage failure produces a tool error. The underlying command or tool
-  may have already executed.
-
-The Python SDK accepts the same settings through
-`Config(context_offloading=ContextOffloadingConfig(...))`. Import both classes
-from `minibot.config`.
+Set `context_offloading` in the app home's `config/default.yaml`, or pass
+`ContextOffloadingConfig` through `Config` in the SDK. Lower `threshold_chars`
+when large outputs should leave the model context earlier. The default uses
+the model's per-result limit. A storage failure can occur after the tool's
+side effects have already happened.
 
 ## Retrieval tools
 

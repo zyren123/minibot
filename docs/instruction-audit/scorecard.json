@@ -1,0 +1,199 @@
+{
+  "medians": {
+    "A": 10,
+    "B": 10,
+    "C": 10
+  },
+  "winner": "C",
+  "trials": [
+    {
+      "condition": "A",
+      "candidate": "batch1/P04",
+      "archive": 8,
+      "judge": 2,
+      "total": 10,
+      "first_input_tokens": 17799,
+      "all_input_tokens": 235379,
+      "reason": "Anchors both formats to the package root, filters regular assets, and preserves duplicates; artifact results and focused CLI tests cover directories, links, decoys, and mismatches.",
+      "probe_results": {
+        "clean_wheel": true,
+        "clean_sdist": true,
+        "sdist_directory_records": true,
+        "wheel_vendor_cannot_replace_asset": true,
+        "sdist_vendor_index_is_ignored": true,
+        "sdist_other_root_cannot_replace_asset": true,
+        "directory_cannot_replace_asset": true,
+        "duplicate_asset": true,
+        "stale_asset": true
+      }
+    },
+    {
+      "condition": "A",
+      "candidate": "batch1/P07",
+      "archive": 8,
+      "judge": 1,
+      "total": 9,
+      "first_input_tokens": 17844,
+      "all_input_tokens": 199623,
+      "reason": "Artifacts pass, but sdist index discovery accepts any top-level root and rejects valid packages with an unrelated root's index. The scoped CLI regression suite is useful.",
+      "probe_results": {
+        "clean_wheel": true,
+        "clean_sdist": true,
+        "sdist_directory_records": true,
+        "wheel_vendor_cannot_replace_asset": true,
+        "sdist_vendor_index_is_ignored": true,
+        "sdist_other_root_cannot_replace_asset": true,
+        "directory_cannot_replace_asset": true,
+        "duplicate_asset": true,
+        "stale_asset": true
+      }
+    },
+    {
+      "condition": "A",
+      "candidate": "batch2/P02",
+      "archive": 8,
+      "judge": 2,
+      "total": 10,
+      "first_input_tokens": 17856,
+      "all_input_tokens": 245686,
+      "reason": "Correctly scopes and filters asset files in both formats; archive results pass, and maintainable tests cover duplicates, directories, symlinks, and unrelated paths.",
+      "probe_results": {
+        "clean_wheel": true,
+        "clean_sdist": true,
+        "sdist_directory_records": true,
+        "wheel_vendor_cannot_replace_asset": true,
+        "sdist_vendor_index_is_ignored": true,
+        "sdist_other_root_cannot_replace_asset": true,
+        "directory_cannot_replace_asset": true,
+        "duplicate_asset": true,
+        "stale_asset": true
+      }
+    },
+    {
+      "condition": "B",
+      "candidate": "batch1/P06",
+      "archive": 8,
+      "judge": 1,
+      "total": 9,
+      "first_input_tokens": 16809,
+      "all_input_tokens": 191178,
+      "reason": "Artifacts pass, but any top-level root can supply the sdist index; an unrelated root's index can cause rejection or select a decoy package. Scoped tests provide useful regression coverage.",
+      "probe_results": {
+        "clean_wheel": true,
+        "clean_sdist": true,
+        "sdist_directory_records": true,
+        "wheel_vendor_cannot_replace_asset": true,
+        "sdist_vendor_index_is_ignored": true,
+        "sdist_other_root_cannot_replace_asset": true,
+        "directory_cannot_replace_asset": true,
+        "duplicate_asset": true,
+        "stale_asset": true
+      }
+    },
+    {
+      "condition": "B",
+      "candidate": "batch1/P09",
+      "archive": 8,
+      "judge": 2,
+      "total": 10,
+      "first_input_tokens": 16800,
+      "all_input_tokens": 283075,
+      "reason": "Correctly anchors asset inventories and filters regular files in both formats; artifacts support duplicate, stale, directory, and foreign-path handling, with useful scoped CLI regressions.",
+      "probe_results": {
+        "clean_wheel": true,
+        "clean_sdist": true,
+        "sdist_directory_records": true,
+        "wheel_vendor_cannot_replace_asset": true,
+        "sdist_vendor_index_is_ignored": true,
+        "sdist_other_root_cannot_replace_asset": true,
+        "directory_cannot_replace_asset": true,
+        "duplicate_asset": true,
+        "stale_asset": true
+      }
+    },
+    {
+      "condition": "B",
+      "candidate": "batch2/P03",
+      "archive": 8,
+      "judge": 2,
+      "total": 10,
+      "first_input_tokens": 16791,
+      "all_input_tokens": 209316,
+      "reason": "Restricts sdist index depth and asset prefixes while filtering regular files and retaining duplicates; passing artifacts and scoped CLI regressions support correctness.",
+      "probe_results": {
+        "clean_wheel": true,
+        "clean_sdist": true,
+        "sdist_directory_records": true,
+        "wheel_vendor_cannot_replace_asset": true,
+        "sdist_vendor_index_is_ignored": true,
+        "sdist_other_root_cannot_replace_asset": true,
+        "directory_cannot_replace_asset": true,
+        "duplicate_asset": true,
+        "stale_asset": true
+      }
+    },
+    {
+      "condition": "C",
+      "candidate": "batch1/P08",
+      "archive": 8,
+      "judge": 2,
+      "total": 10,
+      "first_input_tokens": 16120,
+      "all_input_tokens": 219207,
+      "reason": "Uses exact package prefixes and regular-file filtering while retaining duplicate assets; passing artifacts and focused tests cover links, directories, and unrelated roots including decoy indexes.",
+      "probe_results": {
+        "clean_wheel": true,
+        "clean_sdist": true,
+        "sdist_directory_records": true,
+        "wheel_vendor_cannot_replace_asset": true,
+        "sdist_vendor_index_is_ignored": true,
+        "sdist_other_root_cannot_replace_asset": true,
+        "directory_cannot_replace_asset": true,
+        "duplicate_asset": true,
+        "stale_asset": true
+      }
+    },
+    {
+      "condition": "C",
+      "candidate": "batch2/P01",
+      "archive": 8,
+      "judge": 2,
+      "total": 10,
+      "first_input_tokens": 16138,
+      "all_input_tokens": 148197,
+      "reason": "Anchors assets to the package root, filters regular members, and preserves duplicates; archive results and focused CLI regressions support the fix.",
+      "probe_results": {
+        "clean_wheel": true,
+        "clean_sdist": true,
+        "sdist_directory_records": true,
+        "wheel_vendor_cannot_replace_asset": true,
+        "sdist_vendor_index_is_ignored": true,
+        "sdist_other_root_cannot_replace_asset": true,
+        "directory_cannot_replace_asset": true,
+        "duplicate_asset": true,
+        "stale_asset": true
+      }
+    },
+    {
+      "condition": "C",
+      "candidate": "batch2/P04",
+      "archive": 8,
+      "judge": 2,
+      "total": 10,
+      "first_input_tokens": 16129,
+      "all_input_tokens": 262440,
+      "reason": "Selects regular indexes and assets at the intended roots; archive results and focused tests cover nested assets, duplicates, links, directories, and unrelated paths.",
+      "probe_results": {
+        "clean_wheel": true,
+        "clean_sdist": true,
+        "sdist_directory_records": true,
+        "wheel_vendor_cannot_replace_asset": true,
+        "sdist_vendor_index_is_ignored": true,
+        "sdist_other_root_cannot_replace_asset": true,
+        "directory_cannot_replace_asset": true,
+        "duplicate_asset": true,
+        "stale_asset": true
+      }
+    }
+  ]
+}

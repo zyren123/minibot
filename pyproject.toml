@@ -70,6 +70,7 @@ include = [
     "docs/**",
     "config/**",
     "hooks/**",
+    "scripts/verify_package_static.py",
     "skills/**",
     "examples/**",
     "tests/**",

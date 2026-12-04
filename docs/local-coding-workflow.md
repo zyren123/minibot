@@ -55,8 +55,5 @@ explicit **Stop** or a budget limit holds the run for a deliberate resume throug
 the SDK. If a tool may already have changed the checkout, verify its effects
 before recording an outcome. Ask User questions continue to use the chat form.
 
-Root `AGENTS.md` rules go into the normal model requests. File tools load the
-rules on the paths in their latest batch, and a write waits until the model has
-seen that directory's rules. For shell work in a subdirectory, start by
-inspecting it with `list_dir` or `read_file`. Original messages remain in the
-session JSONL when a valid summary advances the model's history boundary.
+For shell work in a subdirectory, first inspect that directory with
+`list_dir` or `read_file` to give the model its scoped repository instructions.

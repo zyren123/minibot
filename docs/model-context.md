@@ -6,17 +6,9 @@ streaming requests, non-streaming requests, and built-in `Task` subagents.
 
 ## Configure the limits
 
-The defaults are shown below. Set these keys under `llm` in the global
-`config/default.yaml` under the MiniBot app home. SDK users can pass
-`LLMConfig(max_context_tokens=..., max_tool_output_chars=..., max_tokens=...)` in
-`Config(llm=...)`.
-
-```yaml
-llm:
-  max_context_tokens: 100000
-  max_tool_output_chars: 16000
-  max_tokens: 8000
-```
+Set `max_context_tokens`, `max_tool_output_chars`, and `max_tokens` under
+`llm` in the app home's `config/default.yaml`, or pass them to `LLMConfig`
+in the SDK.
 
 Set `max_context_tokens` to the model's total input and output window.
 `max_tokens` sets the preferred completion cap for the main Agent and built-in

@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import sys
 
+import pytest
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -161,3 +163,25 @@ def test_quick_validate_script_validates_skill_structure(tmp_path: Path) -> None
     ok, message = module.validate_skill(invalid_skill)
     assert ok is False
     assert "description" in message.lower()
+
+
+@pytest.mark.parametrize("name", ["skill-creator", "skill-installer"])
+def test_bundled_skill_matches_validator_and_runtime(name, monkeypatch):
+    from src.minibot.skills.loader import SkillLoader
+
+    root = REPO_ROOT / "src/minibot/builtin_skills"
+    validator = _load_script(root / "skill-creator/scripts/quick_validate.py", "bundle_validator")
+    reads = []
+    read_text = Path.read_text
+
+    def track_encoding(path, *args, **kwargs):
+        if path == root / name / "SKILL.md":
+            reads.append(kwargs.get("encoding"))
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", track_encoding)
+    assert validator.validate_skill(root / name) == (True, "Skill is valid")
+    loader = SkillLoader(root, include_defaults=False)
+    assert loader.get_skill_content(name)
+    assert loader.skills[name]["dir"] == root / name
+    assert reads == ["utf-8", "utf-8"]

@@ -34,7 +34,7 @@ def main():
         "args": args,
     }
 
-    with open(log_file, "a") as f:
+    with open(log_file, "a", encoding="utf-8") as f:
         f.write(json.dumps(log_entry) + "\n")
 
     print(json.dumps({"success": True}))

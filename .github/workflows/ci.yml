@@ -42,7 +42,9 @@ jobs:
           python -m pip install .
 
       - name: Run tests
-        run: pytest -q
+        run: |
+          python scripts/check_text_encoding.py
+          pytest -q
 
       - name: Build wheel/sdist (sanity)
         run: python -m build
