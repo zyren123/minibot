@@ -2,7 +2,8 @@
 
 import asyncio
 import importlib
-import subprocess
+import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -32,10 +33,10 @@ class HookExecutor:
                 return await self._execute_function(handler, context, timeout)
             elif handler.endswith(".py"):
                 # Python script
-                return await self._execute_python_script(handler, context, timeout)
+                return await self._execute_script(sys.executable, handler, context, timeout)
             elif handler.endswith(".sh"):
                 # Shell script
-                return await self._execute_shell_script(handler, context, timeout)
+                return await self._execute_script("/bin/bash", handler, context, timeout)
             else:
                 return HookResult(
                     success=False,
@@ -79,48 +80,9 @@ class HookExecutor:
 
         return self._parse_function_result(result)
 
-    async def _execute_python_script(
+    async def _execute_script(
         self,
-        handler: str,
-        context: HookContext,
-        timeout: int,
-    ) -> HookResult:
-        """Execute a Python script handler."""
-        script_path = self._resolve_path(handler)
-        if not script_path.exists():
-            return HookResult(success=False, error=f"Script not found: {handler}")
-
-        # Prepare environment with context
-        env = self._prepare_env(context)
-
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            str(script_path),
-            cwd=self.workdir,
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
-            proc.kill()
-            raise
-
-        if proc.returncode != 0:
-            return HookResult(
-                success=False,
-                error=stderr.decode().strip() or f"Exit code: {proc.returncode}",
-            )
-
-        return self._parse_script_output(stdout.decode())
-
-    async def _execute_shell_script(
-        self,
+        executable: str,
         handler: str,
         context: HookContext,
         timeout: int,
@@ -133,7 +95,7 @@ class HookExecutor:
         env = self._prepare_env(context)
 
         proc = await asyncio.create_subprocess_exec(
-            "/bin/bash",
+            executable,
             str(script_path),
             cwd=self.workdir,
             env=env,
@@ -167,9 +129,6 @@ class HookExecutor:
 
     def _prepare_env(self, context: HookContext) -> dict[str, str]:
         """Prepare environment variables for script execution."""
-        import os
-        import json
-
         env = dict(os.environ)
         env["HOOK_EVENT"] = context.event.value
         env["HOOK_WORKDIR"] = context.workdir
@@ -206,22 +165,12 @@ class HookExecutor:
 
     def _parse_script_output(self, output: str) -> HookResult:
         """Parse output from a script handler."""
-        import json
-
         output = output.strip()
 
         # Try to parse as JSON
         if output.startswith("{"):
             try:
-                data = json.loads(output)
-                return HookResult(
-                    success=data.get("success", True),
-                    output=data.get("output"),
-                    error=data.get("error"),
-                    blocked=data.get("blocked", False),
-                    block_reason=data.get("block_reason"),
-                    modified_context=data.get("modified_context"),
-                )
+                return self._parse_function_result(json.loads(output))
             except json.JSONDecodeError:
                 pass
 

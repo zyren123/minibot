@@ -46,6 +46,36 @@ def test_list_sessions(store: SessionStore) -> None:
         assert s.message_count >= 1
 
 
+def test_list_refreshes_metadata_after_external_changes(
+    store: SessionStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    writer = SessionStore(tmp_path / "sessions")
+    writer.append("edited", {"role": "user", "content": "original"})
+    writer.create("untouched")
+    assert len(store.list_sessions()) == 2
+
+    read_jsonl = store._read_jsonl
+    reads = []
+
+    def track_read(path: Path) -> list[dict]:
+        reads.append(path.stem)
+        return read_jsonl(path)
+
+    monkeypatch.setattr(store, "_read_jsonl", track_read)
+    writer.append("edited", {"role": "assistant", "content": "reply"})
+    assert {m.session_id: m.message_count for m in store.list_sessions()} == {"edited": 2, "untouched": 0}
+    assert reads == ["edited"]
+
+    writer.overwrite("edited", [{"role": "user", "content": "replacement"}])
+    assert {m.session_id: m.preview for m in store.list_sessions()} == {"edited": "replacement", "untouched": ""}
+    assert reads == ["edited", "edited"]
+
+    writer.delete("edited")
+    writer.create("new")
+    assert {m.session_id for m in store.list_sessions()} == {"new", "untouched"}
+    assert reads == ["edited", "edited", "new"]
+
+
 def test_delete_session(store: SessionStore) -> None:
     store.create("del-me")
     store.append("del-me", {"role": "user", "content": "bye"})

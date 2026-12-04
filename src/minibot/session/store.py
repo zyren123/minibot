@@ -27,6 +27,16 @@ class SessionMeta:
     message_count: int
     preview: str  # first user message, truncated
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "path": str(self.path),
+            "created_at": self.created_at.isoformat(),
+            "modified_at": self.modified_at.isoformat(),
+            "message_count": self.message_count,
+            "preview": self.preview,
+        }
+
 
 class SessionStore:
     """Low-level JSONL reader/writer for session history.
@@ -37,6 +47,7 @@ class SessionStore:
     def __init__(self, sessions_dir: Path) -> None:
         self._root = sessions_dir.resolve()
         self._root.mkdir(parents=True, exist_ok=True)
+        self._metadata: dict[Path, tuple[tuple[int, ...], SessionMeta]] = {}
 
     @staticmethod
     def _date_subdir(dt: datetime) -> str:
@@ -177,7 +188,7 @@ class SessionStore:
             current = dict(message)
             updated = updater(current)
             messages[index] = dict(updated) if updated is not None else current
-            self.overwrite(session_id, messages)
+            self._write_jsonl_atomic(path, messages)
             return messages[index]
 
         return None
@@ -203,7 +214,7 @@ class SessionStore:
         path = self.runtime_state_path(session_id)
         if path is None or not path.exists():
             return False
-        if expected is not None and self.load_runtime_state(session_id) != expected:
+        if expected is not None and json.loads(path.read_text(encoding="utf-8")) != expected:
             return False
         path.unlink()
         return True
@@ -224,9 +235,8 @@ class SessionStore:
         messages: list[dict] = []
         for line in path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
-            if not line:
-                continue
-            messages.append(json.loads(line))
+            if line:
+                messages.append(json.loads(line))
         return messages
 
     def delete(self, session_id: str) -> bool:
@@ -248,21 +258,21 @@ class SessionStore:
 
     def list_sessions(self) -> list[SessionMeta]:
         """List all sessions, sorted by modification time descending."""
-        results: list[SessionMeta] = []
+        previous = self._metadata
+        current = {}
         for path in self._root.rglob("*.jsonl"):
-            meta = self._build_meta(path)
-            if meta is not None:
-                results.append(meta)
-        results.sort(key=lambda m: m.modified_at, reverse=True)
-        return results
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            # Detect appends, in-place edits, and atomic replacement by other processes.
+            revision = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            cached = previous.get(path)
+            current[path] = cached if cached and cached[0] == revision else (revision, self._build_meta(path, stat))
+        self._metadata = current
+        return sorted((meta for _, meta in current.values()), key=lambda meta: meta.modified_at, reverse=True)
 
-    def _build_meta(self, path: Path) -> SessionMeta | None:
-        session_id = path.stem
-        try:
-            stat = path.stat()
-        except OSError:
-            return None
-
+    def _build_meta(self, path: Path, stat: os.stat_result) -> SessionMeta:
         # macOS provides st_birthtime; Linux often does not. Fall back to st_ctime.
         created_ts = getattr(stat, "st_birthtime", None)
         if created_ts is None:
@@ -279,7 +289,7 @@ class SessionStore:
                 break
 
         return SessionMeta(
-            session_id=session_id,
+            session_id=path.stem,
             path=path,
             created_at=created_at,
             modified_at=modified_at,

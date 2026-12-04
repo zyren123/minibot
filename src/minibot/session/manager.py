@@ -69,6 +69,9 @@ class SessionManager:
         """List all sessions sorted by last modified descending."""
         return self.store.list_sessions()
 
+    def list_metadata(self) -> list[dict[str, Any]]:
+        return [meta.to_dict() for meta in self.list_all()]
+
     def delete(self, session_id: str) -> bool:
         """Delete a session. Returns True if found."""
         return self.store.delete(session_id)

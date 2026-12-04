@@ -8,7 +8,6 @@ from contextlib import asynccontextmanager, nullcontext
 from contextlib import suppress
 from contextvars import ContextVar
 from datetime import datetime
-import json
 from pathlib import Path
 import uuid
 from typing import Any, Literal, TypeVar
@@ -72,6 +71,7 @@ from .session.compaction import (
     CheckpointPublicationError, CompactionCheckpoint, CompactionSnapshot, active_compaction_id, message_id,
     restore_compaction,
 )
+from .session.messages import latest_user_message_id, new_message_id
 from .hooks.events import HookEvent
 from .hooks.manager import HookManager
 from .mcp.manager import MCPManager
@@ -873,50 +873,11 @@ You are now live. Await instructions and begin the loop.""",
                 return
 
     @staticmethod
-    def _new_message_id() -> str:
-        return f"msg-{uuid.uuid4().hex[:12]}"
-
-    @staticmethod
     def _auto_compact_threshold_tokens(max_context_tokens: int) -> int:
         threshold = int(max_context_tokens * 0.8)
         if threshold > 0:
             return threshold
         return max(max_context_tokens, 1)
-
-    @staticmethod
-    def _estimate_text_tokens(text: str) -> int:
-        if not text:
-            return 0
-        return max(1, (len(text.encode("utf-8")) + 3) // 4)
-
-    @classmethod
-    def _estimate_context_usage(cls, messages: list[dict[str, Any]]) -> dict[str, int]:
-        total_tokens = 0
-        for message in messages:
-            total_tokens += 6
-            for key in ("role", "content", "reasoning", "tool_call_id", "tool_name"):
-                value = message.get(key)
-                if value is None:
-                    continue
-                total_tokens += cls._estimate_text_tokens(str(value))
-            tool_calls = message.get("tool_calls")
-            if tool_calls:
-                try:
-                    tool_call_text = json.dumps(tool_calls, ensure_ascii=False)
-                except TypeError:
-                    tool_call_text = str(tool_calls)
-                total_tokens += cls._estimate_text_tokens(tool_call_text)
-        return {"total_tokens": max(total_tokens, 1)}
-
-    @staticmethod
-    def _latest_user_message_id(messages: list[dict[str, Any]]) -> str | None:
-        for message in reversed(messages):
-            if message.get("role") != "user":
-                continue
-            message_id = message.get("message_id")
-            if isinstance(message_id, str) and message_id.strip():
-                return message_id
-        return None
 
     @staticmethod
     async def _close_stream(stream: Any) -> None:
@@ -1333,7 +1294,7 @@ You are now live. Await instructions and begin the loop.""",
         trace = (
             RunTrace(
                 Path(self.config.trace_dir), self.session_id, run_id=run_id,
-                parent_run_id=parent_run_id, user_message_id=self._latest_user_message_id(messages),
+                parent_run_id=parent_run_id, user_message_id=latest_user_message_id(messages),
                 bot_id=self.config.trace_bot_id,
             )
             if self.config.trace_dir is not None else None
@@ -1457,7 +1418,7 @@ You are now live. Await instructions and begin the loop.""",
         if plan is None:
             return
 
-        compaction_id = self._new_message_id()
+        compaction_id = new_message_id()
         trigger: Literal["usage", "estimate"] = "usage" if reported_tokens > threshold else "estimate"
         trace = self._trace_context.get()
         await self._emit({
@@ -1590,8 +1551,8 @@ You are now live. Await instructions and begin the loop.""",
             reply: ModelReply | None = None
             stream_rendered = False
 
-            assistant_message_id = self._new_message_id()
-            parent_user_message_id = self._latest_user_message_id(messages)
+            assistant_message_id = new_message_id()
+            parent_user_message_id = latest_user_message_id(messages)
             max_context_tokens = int(self.config.llm.max_context_tokens)
             auto_compact_threshold_tokens = self._auto_compact_threshold_tokens(max_context_tokens)
 
@@ -1822,7 +1783,7 @@ You are now live. Await instructions and begin the loop.""",
 
         await batch.run(
             messages, budget,
-            new_message_id=self._new_message_id,
+            new_message_id=new_message_id,
             report_call=report_call, parallel_read=self._can_parallelize_read, run_read_group=run_read_group,
             execute=execute, report_result=report_result,
             receive_answer=receive_answer, report_answer=report_answer, publish_messages=publish_messages,

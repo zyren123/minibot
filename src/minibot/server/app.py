@@ -465,34 +465,17 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Model not found") from exc
 
-    def _session_meta(bot_id: str) -> list[dict[str, Any]]:
-        sessions = manager.sessions_for(bot_id).list_all()
-        out: list[dict[str, Any]] = []
-        for meta in sessions:
-            out.append(
-                {
-                    "session_id": meta.session_id,
-                    "path": str(meta.path),
-                    "created_at": meta.created_at.isoformat(),
-                    "modified_at": meta.modified_at.isoformat(),
-                    "message_count": meta.message_count,
-                    "preview": meta.preview,
-                }
-            )
-        return out
-
     @app.get("/api/sessions")
     async def list_sessions_default() -> list[dict[str, Any]]:
-        return _session_meta("default")
+        return await list_sessions("default")
 
     @app.get("/api/bots/{bot_id}/sessions")
     async def list_sessions(bot_id: str) -> list[dict[str, Any]]:
-        return _session_meta(bot_id)
+        return manager.sessions_for(bot_id).list_metadata()
 
     @app.post("/api/sessions")
     async def create_session() -> dict[str, str]:
-        session_id = manager.sessions_for("default").create()
-        return {"session_id": session_id}
+        return await create_bot_session("default")
 
     @app.post("/api/bots/{bot_id}/sessions")
     async def create_bot_session(bot_id: str) -> dict[str, str]:
@@ -683,12 +666,7 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
 
     @app.post("/api/sessions/{session_id}/cancel")
     async def cancel_session(session_id: str) -> dict[str, str]:
-        try:
-            bot = await manager.get_bot("default", session_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        bot.cancel()
-        return {"status": "ok"}
+        return await cancel_bot_session("default", session_id)
 
     @app.post("/api/bots/{bot_id}/sessions/{session_id}/cancel")
     async def cancel_bot_session(bot_id: str, session_id: str) -> dict[str, str]:
@@ -701,27 +679,7 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
 
     @app.post("/api/chat")
     async def chat(req: ChatRequest) -> Any:
-        session_id = req.session_id or manager.sessions_for("default").create()
-        lock = await manager.session_lock("default", session_id)
-        async with lock:
-            try:
-                bot = await manager.get_bot("default", session_id)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            try:
-                result = await bot.chat(
-                    req.prompt,
-                    session_id=session_id,
-                    reasoning_effort=req.reasoning_effort,
-                )
-            except Exception as exc:
-                raise HTTPException(status_code=500, detail=str(exc)) from exc
-        return {
-            "session_id": result.session_id,
-            "assistant_text": result.assistant_text,
-            "messages": result.messages,
-            "usage": result.usage,
-        }
+        return await bot_chat("default", req)
 
     @app.post("/api/bots/{bot_id}/chat")
     async def bot_chat(bot_id: str, req: ChatRequest) -> Any:

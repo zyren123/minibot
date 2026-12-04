@@ -20,7 +20,7 @@ from ..core.runtime_budget import RuntimeBudgetExceeded
 from ..events import StreamEvent
 from ..file_checkpoints import FileCheckpoint, FileCheckpointError, GitFileCheckpoints, finish_file_operation
 from ..session.manager import SessionManager
-from ..session.messages import normalize_tool_calls
+from ..session.messages import latest_user_message_id, new_message_id, normalize_tool_calls
 from ..subagents.deliverables import ChildArtifact
 from ..subagents.durable import DurableSubagents
 from ..tools.base import BaseTool
@@ -60,20 +60,6 @@ def _last_assistant_usage(messages: list[dict[str, Any]]) -> dict[str, int] | No
         if isinstance(usage, dict) and usage:
             return dict(usage)
     return None
-
-
-def _last_user_message_id(messages: list[dict[str, Any]]) -> str | None:
-    for msg in reversed(messages):
-        if msg.get("role") != "user":
-            continue
-        message_id = msg.get("message_id")
-        if isinstance(message_id, str) and message_id.strip():
-            return message_id
-    return None
-
-
-def _new_message_id() -> str:
-    return f"msg-{uuid.uuid4().hex[:12]}"
 
 
 @dataclass
@@ -312,19 +298,6 @@ class Minibot:
             self._session_manager.append_message(state.session_id, dict(message))
             state.persisted_message_ids.add(message_id)
             return
-
-    def _update_in_memory_message(
-        self,
-        message_id: str,
-        updater: Callable[[dict[str, Any]], dict[str, Any]],
-    ) -> dict[str, Any] | None:
-        for index, message in enumerate(self.messages):
-            if message.get("message_id") != message_id:
-                continue
-            updated = updater(dict(message))
-            self.messages[index] = updated
-            return updated
-        return None
 
     async def _handle_stream_persistence_event(
         self,
@@ -625,19 +598,7 @@ class Minibot:
     def list_sessions(self) -> list[dict[str, Any]]:
         if self._session_manager is None:
             return []
-        sessions = []
-        for meta in self._session_manager.list_all():
-            sessions.append(
-                {
-                    "session_id": meta.session_id,
-                    "path": str(meta.path),
-                    "created_at": meta.created_at.isoformat(),
-                    "modified_at": meta.modified_at.isoformat(),
-                    "message_count": meta.message_count,
-                    "preview": meta.preview,
-                }
-            )
-        return sessions
+        return self._session_manager.list_metadata()
 
     def delete_session(self, session_id: str) -> bool:
         if self._session_manager is None:
@@ -1058,7 +1019,7 @@ class Minibot:
         published: set[str] = set()
         usage: dict[str, int] | None = None
         interrupted_error: UserInterruptedError | None = None
-        parent_user_message_id = _last_user_message_id(self.messages)
+        parent_user_message_id = latest_user_message_id(self.messages)
         trace_options: dict[str, Any] = {}
         if self.config.trace_dir is not None:
             trace_options = {
@@ -1087,7 +1048,7 @@ class Minibot:
             error_msg = {
                 "role": "assistant",
                 "content": f"[Error: {exc}]",
-                "message_id": _new_message_id(),
+                "message_id": new_message_id(),
                 "parent_user_message_id": parent_user_message_id,
             }
             self.messages.append(error_msg)
@@ -1130,7 +1091,7 @@ class Minibot:
         def seed() -> list[dict[str, Any]]:
             messages = sessions.load(session_id) if sessions is not None else working[:]
             if prompt is not None:
-                messages.append({"role": "user", "content": prompt, "message_id": _new_message_id()})
+                messages.append({"role": "user", "content": prompt, "message_id": new_message_id()})
             return messages
 
         publish = None
@@ -1166,7 +1127,7 @@ class Minibot:
             return await self._run_durable_once(
                 prompt=prompt, interrupt_queue=interrupt_queue, reasoning_effort=reasoning_effort,
             )
-        user_msg = {"role": "user", "content": prompt, "message_id": _new_message_id()}
+        user_msg = {"role": "user", "content": prompt, "message_id": new_message_id()}
         self.messages.append(user_msg)
         if self._session_manager is not None:
             self._session_manager.append_message(self.session_id, user_msg)

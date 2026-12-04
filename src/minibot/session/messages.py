@@ -3,6 +3,20 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import uuid4
+
+
+def new_message_id() -> str:
+    return f"msg-{uuid4().hex[:12]}"
+
+
+def latest_user_message_id(messages: list[dict[str, Any]]) -> str | None:
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            identifier = message.get("message_id")
+            if isinstance(identifier, str) and identifier.strip():
+                return identifier
+    return None
 
 
 def normalize_tool_calls(value: Any) -> list[dict[str, Any]]:
@@ -15,27 +29,15 @@ def normalize_tool_calls(value: Any) -> list[dict[str, Any]]:
         if not isinstance(raw, dict):
             continue
         tool_id = str(raw.get("id") or f"tool-call-{index}")
-        function = raw.get("function")
-        if isinstance(function, dict):
-            normalized.append(
-                {
-                    "id": tool_id,
-                    "type": str(raw.get("type") or "function"),
-                    "function": {
-                        "name": str(function.get("name") or ""),
-                        "arguments": str(function.get("arguments") or ""),
-                    },
-                }
-            )
-            continue
-
+        nested = raw.get("function")
+        function = nested if isinstance(nested, dict) else raw
         normalized.append(
             {
                 "id": tool_id,
-                "type": "function",
+                "type": str(raw.get("type") or "function") if isinstance(nested, dict) else "function",
                 "function": {
-                    "name": str(raw.get("name") or ""),
-                    "arguments": str(raw.get("arguments") or ""),
+                    "name": str(function.get("name") or ""),
+                    "arguments": str(function.get("arguments") or ""),
                 },
             }
         )
