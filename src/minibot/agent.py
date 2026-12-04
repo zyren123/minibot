@@ -20,7 +20,12 @@ from .core.artifacts import ArtifactRun, ArtifactStore, current_artifacts
 from .core.client import LLMClient
 from .core.model_attempt import model_attempt
 from .core.model_context import (
-    ContextWindowExceeded, estimate_payload_tokens, estimate_text_tokens, plan_compaction, prepare_model_request,
+    ContextWindowExceeded,
+    compaction_threshold_tokens,
+    estimate_payload_tokens,
+    estimate_text_tokens,
+    plan_compaction,
+    prepare_model_request,
 )
 from .core.model_reply import ModelCharge, ModelReply, ReplyFallback, StreamedModelReply, decode_reply
 from .core.coding_workspace import CodingWorkspace
@@ -873,13 +878,6 @@ You are now live. Await instructions and begin the loop.""",
                 return
 
     @staticmethod
-    def _auto_compact_threshold_tokens(max_context_tokens: int) -> int:
-        threshold = int(max_context_tokens * 0.8)
-        if threshold > 0:
-            return threshold
-        return max(max_context_tokens, 1)
-
-    @staticmethod
     async def _close_stream(stream: Any) -> None:
         close_fn = getattr(stream, "close", None)
         if callable(close_fn):
@@ -1406,7 +1404,7 @@ You are now live. Await instructions and begin the loop.""",
     ) -> None:
         llm = self.config.llm
         window = int(llm.max_context_tokens)
-        threshold = self._auto_compact_threshold_tokens(window)
+        threshold = compaction_threshold_tokens(window)
         estimate = estimate_payload_tokens((system, messages, tools))
         if max(estimate, reported_tokens) <= threshold:
             return
@@ -1554,7 +1552,7 @@ You are now live. Await instructions and begin the loop.""",
             assistant_message_id = new_message_id()
             parent_user_message_id = latest_user_message_id(messages)
             max_context_tokens = int(self.config.llm.max_context_tokens)
-            auto_compact_threshold_tokens = self._auto_compact_threshold_tokens(max_context_tokens)
+            auto_compact_threshold_tokens = compaction_threshold_tokens(max_context_tokens)
 
             if self._streaming_active():
                 try:

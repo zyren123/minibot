@@ -38,6 +38,11 @@ class CompactionPlan:
     output_tokens: int
 
 
+def compaction_threshold_tokens(max_context_tokens: int) -> int:
+    threshold = int(max_context_tokens * 0.8)
+    return threshold if threshold > 0 else max(max_context_tokens, 1)
+
+
 def estimate_text_tokens(text: str) -> int:
     if text.isascii():
         return (len(text) + 3) // 4

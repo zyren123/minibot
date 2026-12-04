@@ -8,13 +8,6 @@ import type {
   DeletedModelsResult,
   DurableRunDetail,
   DurableRunSummary,
-  MemoryGraphResponse,
-  MemoryNamespace,
-  MemoryNodeDetail,
-  MemorySearchResult,
-  MemorySystemView,
-  MemorySystemViewName,
-  MemoryTreeResponse,
   MemoryWorkspaceConfig,
   MemoryWorkspaceDirectory,
   MemoryWorkspaceDocument,
@@ -43,30 +36,50 @@ import type {
 import { parseContextCompactionEvent } from "./contextCompaction";
 import { parseToolApprovalEvent } from "./toolApprovals";
 
+async function requireOk(response: Response): Promise<Response> {
+  if (!response.ok) throw new Error(await response.text());
+  return response;
+}
+
+function jsonBody(method: "POST" | "PUT", body: unknown): RequestInit {
+  return {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await requireOk(await fetch(path, init));
+  return response.json();
+}
+
 export async function apiGet<T>(path: string): Promise<T> {
-  const resp = await fetch(path);
-  if (!resp.ok) throw new Error(await resp.text());
-  return (await resp.json()) as T;
+  return requestJson<T>(path);
 }
 
 export async function apiPut<T>(path: string, body: unknown): Promise<T> {
-  const resp = await fetch(path, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!resp.ok) throw new Error(await resp.text());
-  return (await resp.json()) as T;
+  return requestJson<T>(path, jsonBody("PUT", body));
 }
 
 export async function apiPost<T>(path: string, body: unknown): Promise<T> {
-  const resp = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!resp.ok) throw new Error(await resp.text());
-  return (await resp.json()) as T;
+  return requestJson<T>(path, jsonBody("POST", body));
+}
+
+function apiDelete<T>(path: string): Promise<T> {
+  return requestJson<T>(path, { method: "DELETE" });
+}
+
+function botPath(botId: string) {
+  return `/api/bots/${encodeURIComponent(botId)}`;
+}
+
+function sessionPath(botId: string, sessionId: string) {
+  return `${botPath(botId)}/sessions/${encodeURIComponent(sessionId)}`;
+}
+
+function messagePath(botId: string, sessionId: string, messageId: string) {
+  return `${sessionPath(botId, sessionId)}/messages/${encodeURIComponent(messageId)}`;
 }
 
 export async function listBots(): Promise<BotMeta[]> {
@@ -78,20 +91,18 @@ export async function createBot(name?: string): Promise<BotMeta> {
 }
 
 export async function deleteBot(botId: string): Promise<{ deleted: boolean }> {
-  const resp = await fetch(`/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" });
-  if (!resp.ok) throw new Error(await resp.text());
-  return (await resp.json()) as { deleted: boolean };
+  return apiDelete(botPath(botId));
 }
 
 export async function getBotConfig(botId: string): Promise<BotConfig> {
-  return apiGet<BotConfig>(`/api/bots/${encodeURIComponent(botId)}/config`);
+  return apiGet<BotConfig>(`${botPath(botId)}/config`);
 }
 
 export async function updateBotConfig(
   botId: string,
   body: Partial<BotConfig> & { api_key?: string | null },
 ): Promise<{ status: string }> {
-  return apiPut<{ status: string }>(`/api/bots/${encodeURIComponent(botId)}/config`, body);
+  return apiPut<{ status: string }>(`${botPath(botId)}/config`, body);
 }
 
 export class MemoryWorkspaceRequestError extends Error {
@@ -101,7 +112,7 @@ export class MemoryWorkspaceRequestError extends Error {
 }
 
 async function requestMemoryWorkspace<T>(botId: string, route: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api/bots/${encodeURIComponent(botId)}/memory/workspace${route}`, init);
+  const response = await fetch(`${botPath(botId)}/memory/workspace${route}`, init);
   if (!response.ok) {
     const error: unknown = await response.json().catch(() => null);
     const message = error && typeof error === "object" && "detail" in error && typeof error.detail === "string"
@@ -112,10 +123,6 @@ async function requestMemoryWorkspace<T>(botId: string, route: string, init?: Re
   return response.json();
 }
 
-function workspacePut(body: object): RequestInit {
-  return { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
-}
-
 export function getMemoryWorkspaceConfig(botId: string, signal?: AbortSignal) {
   return requestMemoryWorkspace<MemoryWorkspaceConfig>(botId, "/config", { signal });
 }
@@ -124,7 +131,7 @@ export function updateMemoryWorkspaceConfig(
   botId: string,
   config: UpdateMemoryWorkspaceConfig,
 ) {
-  return requestMemoryWorkspace<MemoryWorkspaceConfig>(botId, "/config", workspacePut(config));
+  return requestMemoryWorkspace<MemoryWorkspaceConfig>(botId, "/config", jsonBody("PUT", config));
 }
 
 export function getMemoryWorkspaceDirectory(
@@ -144,7 +151,7 @@ export function getMemoryWorkspaceDocument(
 }
 
 export function updateMemoryWorkspaceDocument(botId: string, update: UpdateMemoryWorkspaceDocument) {
-  return requestMemoryWorkspace<MemoryWorkspaceDocument>(botId, "/document", workspacePut(update));
+  return requestMemoryWorkspace<MemoryWorkspaceDocument>(botId, "/document", jsonBody("PUT", update));
 }
 
 export function searchMemoryWorkspace(
@@ -159,94 +166,6 @@ export function getMemoryWorkspaceGraph(botId: string, provider: MemoryWorkspace
   return requestMemoryWorkspace<MemoryWorkspaceEntry[]>(
     botId, `/graph?${new URLSearchParams({ provider })}`, { signal },
   );
-}
-
-export async function listMemoryNamespaces(botId: string): Promise<MemoryNamespace[]> {
-  return apiGet<MemoryNamespace[]>(`/api/bots/${encodeURIComponent(botId)}/memory/namespaces`);
-}
-
-export async function createMemoryNamespace(
-  botId: string,
-  body: { slug: string; title: string; description?: string | null },
-): Promise<MemoryNamespace> {
-  return apiPost<MemoryNamespace>(`/api/bots/${encodeURIComponent(botId)}/memory/namespaces`, body);
-}
-
-export async function createMemoryNode(
-  botId: string,
-  body: {
-    parent_uri?: string | null;
-    slug?: string | null;
-    title: string;
-    kind?: "folder" | "memory";
-    node_type?: string | null;
-    content?: string;
-    is_core?: boolean;
-    priority?: number;
-  },
-): Promise<{ id: string; uri: string; title: string; kind: string; node_type: string | null; is_core: boolean; priority: number }> {
-  return apiPost(`/api/bots/${encodeURIComponent(botId)}/memory/nodes`, body);
-}
-
-export async function updateMemoryNode(
-  botId: string,
-  body: {
-    uri: string;
-    parent_uri?: string | null;
-    slug?: string | null;
-    title?: string | null;
-    node_type?: string | null;
-    content?: string | null;
-    is_core?: boolean | null;
-    priority?: number | null;
-  },
-): Promise<{ id: string; uri: string; title: string; kind: string; node_type: string | null; is_core: boolean; priority: number }> {
-  return apiPut(`/api/bots/${encodeURIComponent(botId)}/memory/node`, body);
-}
-
-export async function deleteMemoryNode(botId: string, uri: string): Promise<{ deleted: boolean; deleted_count: number; deleted_uris: string[] }> {
-  const resp = await fetch(`/api/bots/${encodeURIComponent(botId)}/memory/node`, {
-    method: "DELETE",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ uri }),
-  });
-  if (!resp.ok) throw new Error(await resp.text());
-  return (await resp.json()) as { deleted: boolean; deleted_count: number; deleted_uris: string[] };
-}
-
-export async function deleteMemoryNodes(
-  botId: string,
-  uris: string[],
-): Promise<{ deleted: boolean; deleted_count: number; deleted_uris: string[] }> {
-  const resp = await fetch(`/api/bots/${encodeURIComponent(botId)}/memory/nodes`, {
-    method: "DELETE",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ uris }),
-  });
-  if (!resp.ok) throw new Error(await resp.text());
-  return (await resp.json()) as { deleted: boolean; deleted_count: number; deleted_uris: string[] };
-}
-
-export async function getMemoryTree(botId: string): Promise<MemoryTreeResponse> {
-  return apiGet<MemoryTreeResponse>(`/api/bots/${encodeURIComponent(botId)}/memory/tree`);
-}
-
-export async function getMemoryGraph(botId: string): Promise<MemoryGraphResponse> {
-  return apiGet<MemoryGraphResponse>(`/api/bots/${encodeURIComponent(botId)}/memory/graph`);
-}
-
-export async function getMemoryNode(botId: string, uri: string): Promise<MemoryNodeDetail> {
-  return apiGet<MemoryNodeDetail>(`/api/bots/${encodeURIComponent(botId)}/memory/node?uri=${encodeURIComponent(uri)}`);
-}
-
-export async function searchMemory(botId: string, query: string, limit = 8): Promise<MemorySearchResult[]> {
-  return apiGet<MemorySearchResult[]>(
-    `/api/bots/${encodeURIComponent(botId)}/memory/search?query=${encodeURIComponent(query)}&limit=${limit}`,
-  );
-}
-
-export async function getMemoryView(botId: string, viewName: MemorySystemViewName): Promise<MemorySystemView> {
-  return apiGet<MemorySystemView>(`/api/bots/${encodeURIComponent(botId)}/memory/views/${viewName}`);
 }
 
 export async function listDashboard(): Promise<DashboardData> {
@@ -282,9 +201,7 @@ export async function updatePlatform(
 }
 
 export async function deletePlatform(platformId: string): Promise<{ deleted: boolean }> {
-  const resp = await fetch(`/api/platforms/${encodeURIComponent(platformId)}`, { method: "DELETE" });
-  if (!resp.ok) throw new Error(await resp.text());
-  return (await resp.json()) as { deleted: boolean };
+  return apiDelete(`/api/platforms/${encodeURIComponent(platformId)}`);
 }
 
 export async function listAvailableModels(): Promise<AvailableModel[]> {
@@ -292,7 +209,7 @@ export async function listAvailableModels(): Promise<AvailableModel[]> {
 }
 
 export async function listSubagentCandidates(botId: string): Promise<SubagentCandidate[]> {
-  return apiGet<SubagentCandidate[]>(`/api/bots/${encodeURIComponent(botId)}/subagent-candidates`);
+  return apiGet<SubagentCandidate[]>(`${botPath(botId)}/subagent-candidates`);
 }
 
 export async function createProvider(body: {
@@ -349,11 +266,7 @@ export async function createSkill(body: {
 }
 
 export async function deleteSkill(scope: string, folderName: string): Promise<SkillDeleteResult> {
-  const resp = await fetch(`/api/skills/${encodeURIComponent(scope)}/${encodeURIComponent(folderName)}`, {
-    method: "DELETE",
-  });
-  if (!resp.ok) throw new Error(await resp.text());
-  return (await resp.json()) as SkillDeleteResult;
+  return apiDelete(`/api/skills/${encodeURIComponent(scope)}/${encodeURIComponent(folderName)}`);
 }
 
 export async function listMcpServers(): Promise<MCPServerInfo[]> {
@@ -373,20 +286,15 @@ export async function disconnectMcpServer(name: string): Promise<MCPServerInfo> 
 }
 
 export async function listSessions(botId: string): Promise<SessionMeta[]> {
-  return apiGet<SessionMeta[]>(`/api/bots/${encodeURIComponent(botId)}/sessions`);
+  return apiGet<SessionMeta[]>(`${botPath(botId)}/sessions`);
 }
 
 export async function createSession(botId: string): Promise<{ session_id: string }> {
-  return apiPost<{ session_id: string }>(`/api/bots/${encodeURIComponent(botId)}/sessions`, {});
+  return apiPost<{ session_id: string }>(`${botPath(botId)}/sessions`, {});
 }
 
 export async function deleteSession(botId: string, sessionId: string): Promise<{ deleted: boolean }> {
-  const resp = await fetch(
-    `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}`,
-    { method: "DELETE" },
-  );
-  if (!resp.ok) throw new Error(await resp.text());
-  return (await resp.json()) as { deleted: boolean };
+  return apiDelete(sessionPath(botId, sessionId));
 }
 
 export async function loadSession(
@@ -394,7 +302,7 @@ export async function loadSession(
   sessionId: string,
   page?: { limit: number; before?: string },
 ): Promise<SessionData> {
-  const route = `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}`;
+  const route = sessionPath(botId, sessionId);
   if (!page) return apiGet<SessionData>(route);
   const query = new URLSearchParams({ limit: String(page.limit) });
   if (page.before !== undefined) query.set("before", page.before);
@@ -402,22 +310,23 @@ export async function loadSession(
 }
 
 export async function getPendingQuestion(botId: string, sessionId: string): Promise<PendingQuestion | null> {
-  const resp = await fetch(
-    `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/pending-question`,
-  );
-  if (resp.status === 204) return null;
-  if (!resp.ok) throw new Error(await resp.text());
-  const payload = (await resp.json()) as PendingQuestion | null;
-  return payload;
+  const response = await requireOk(await fetch(`${sessionPath(botId, sessionId)}/pending-question`));
+  return response.status === 204 ? null : response.json();
 }
+
+type QuestionAnswer = {
+  question_id: string;
+  answer_text: string;
+  selected_option_value?: string | null;
+};
 
 export async function submitPendingQuestionAnswer(
   botId: string,
   sessionId: string,
-  body: { question_id: string; answer_text: string; selected_option_value?: string | null },
+  body: QuestionAnswer,
 ): Promise<{ status: string }> {
   return apiPost<{ status: string }>(
-    `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/answer`,
+    `${sessionPath(botId, sessionId)}/answer`,
     body,
   );
 }
@@ -431,33 +340,24 @@ export async function submitToolApproval({
   approved: boolean;
 }): Promise<"accepted" | "stale"> {
   const resp = await fetch(
-    `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/tool-approvals/${encodeURIComponent(approvalId)}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ approved }),
-    },
+    `${sessionPath(botId, sessionId)}/tool-approvals/${encodeURIComponent(approvalId)}`,
+    jsonBody("POST", { approved }),
   );
   if (resp.status === 409) return "stale";
-  if (!resp.ok) throw new Error(await resp.text());
+  await requireOk(resp);
   return "accepted";
 }
 
 export async function* submitPendingQuestionAnswerStream(
   botId: string,
   sessionId: string,
-  body: { question_id: string; answer_text: string; selected_option_value?: string | null },
+  body: QuestionAnswer,
 ): AsyncGenerator<StreamEvent> {
   const resp = await fetch(
-    `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/answer/stream`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    },
+    `${sessionPath(botId, sessionId)}/answer/stream`,
+    jsonBody("POST", body),
   );
-  if (!resp.ok) throw new Error(await resp.text());
-  yield* streamResponse(resp);
+  yield* streamResponse(await requireOk(resp));
 }
 
 export async function deleteSessionMessage(
@@ -465,12 +365,7 @@ export async function deleteSessionMessage(
   sessionId: string,
   messageId: string,
 ): Promise<DeletedMessageResult> {
-  const resp = await fetch(
-    `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}`,
-    { method: "DELETE" },
-  );
-  if (!resp.ok) throw new Error(await resp.text());
-  return (await resp.json()) as DeletedMessageResult;
+  return apiDelete(messagePath(botId, sessionId, messageId));
 }
 
 export async function regenerateSessionMessage(
@@ -479,7 +374,7 @@ export async function regenerateSessionMessage(
   messageId: string,
 ): Promise<RegeneratedMessageResult> {
   return apiPost<RegeneratedMessageResult>(
-    `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/regenerate`,
+    `${messagePath(botId, sessionId, messageId)}/regenerate`,
     {},
   );
 }
@@ -530,7 +425,7 @@ export async function updateConfig(body: Partial<Config> & { api_key?: string | 
 
 export async function cancelSession(botId: string, sessionId: string): Promise<{ status: string }> {
   return apiPost<{ status: string }>(
-    `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/cancel`,
+    `${sessionPath(botId, sessionId)}/cancel`,
     {},
   );
 }
@@ -541,17 +436,12 @@ export async function* streamChat(
   prompt: string,
   reasoningEffort?: ReasoningEffort | null,
 ): AsyncGenerator<StreamEvent> {
-  const resp = await fetch(`/api/bots/${encodeURIComponent(botId)}/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      session_id: sessionId,
-      prompt,
-      reasoning_effort: reasoningEffort || null,
-    }),
-  });
-  if (!resp.ok) throw new Error(await resp.text());
-  yield* streamResponse(resp);
+  const resp = await fetch(`${botPath(botId)}/stream`, jsonBody("POST", {
+    session_id: sessionId,
+    prompt,
+    reasoning_effort: reasoningEffort || null,
+  }));
+  yield* streamResponse(await requireOk(resp));
 }
 
 export async function* streamRegenerateSessionMessage(
@@ -561,22 +451,15 @@ export async function* streamRegenerateSessionMessage(
   reasoningEffort?: ReasoningEffort | null,
 ): AsyncGenerator<StreamEvent> {
   const resp = await fetch(
-    `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/regenerate/stream`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        reasoning_effort: reasoningEffort || null,
-      }),
-    },
+    `${messagePath(botId, sessionId, messageId)}/regenerate/stream`,
+    jsonBody("POST", { reasoning_effort: reasoningEffort || null }),
   );
-  if (!resp.ok) throw new Error(await resp.text());
-  yield* streamResponse(resp);
+  yield* streamResponse(await requireOk(resp));
 }
 
 
 function sessionRunsPath(botId: string, sessionId: string) {
-  return `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/runs`;
+  return `${sessionPath(botId, sessionId)}/runs`;
 }
 
 export function listDurableRuns(botId: string, sessionId: string): Promise<DurableRunSummary[]> {
@@ -601,6 +484,5 @@ export async function* streamDurableRunResume(
 ): AsyncGenerator<StreamEvent> {
   const resp = await fetch(`${sessionRunsPath(botId, sessionId)}/${encodeURIComponent(runId)}/resume?background=true`, { method: "POST" });
   if (resp.status === 409) return;
-  if (!resp.ok) throw new Error(await resp.text());
-  yield* streamResponse(resp);
+  yield* streamResponse(await requireOk(resp));
 }

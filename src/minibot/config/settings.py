@@ -474,9 +474,11 @@ def load_config(
         subagents=_parse_subagents_config(default_config.get("subagents")),
         session=_parse_session_config(default_config.get("session"), app_home),
         trace_dir=default_config.get("trace_dir"),
-        context_offloading=_parse_context_offloading(default_config.get("context_offloading", {})),
-        runtime_budget=_parse_runtime_budget(default_config.get("runtime_budget", {})),
-        tool_permissions=_parse_tool_permissions(default_config.get("tool_permissions", {})),
+        context_offloading=_parse_mapping(
+            ContextOffloadingConfig, default_config.get("context_offloading", {}), "context_offloading",
+        ),
+        runtime_budget=_parse_mapping(RuntimeBudgetConfig, default_config.get("runtime_budget", {}), "runtime_budget"),
+        tool_permissions=_parse_mapping(ToolPermissionsConfig, default_config.get("tool_permissions", {}), "tool_permissions"),
         file_checkpoints=default_config.get("file_checkpoints", False),
         durable_execution=default_config.get("durable_execution", False),
         coding_workflow=default_config.get("coding_workflow", False),
@@ -487,55 +489,27 @@ def load_config(
     return config
 
 
+def _parse_mapping[T](
+    schema: type[T], data: Any, key: str, **defaults: Any,
+) -> T:
+    if not isinstance(data, dict):
+        raise ValueError(f"{key} must be a mapping")
+    try:
+        return schema(**{**defaults, **data})
+    except TypeError as exc:
+        raise ValueError(f"Invalid {key} configuration: {exc}") from exc
+
+
 def _parse_workspace_config(data: Any, *, default_backend: str = "local") -> WorkspaceConfig:
-    if not isinstance(data, dict):
-        raise ValueError("workspace must be a mapping")
-    try:
-        return WorkspaceConfig(**{"backend": default_backend, **data})
-    except TypeError as exc:
-        raise ValueError(f"Invalid workspace configuration: {exc}") from exc
-
-
-def _parse_context_offloading(data: Any) -> ContextOffloadingConfig:
-    if not isinstance(data, dict):
-        raise ValueError("context_offloading must be a mapping")
-    try:
-        return ContextOffloadingConfig(**data)
-    except TypeError as exc:
-        raise ValueError(f"Invalid context_offloading configuration: {exc}") from exc
-
-
-def _parse_runtime_budget(data: Any) -> RuntimeBudgetConfig:
-    if not isinstance(data, dict):
-        raise ValueError("runtime_budget must be a mapping")
-    try:
-        return RuntimeBudgetConfig(**data)
-    except TypeError as exc:
-        raise ValueError(f"Invalid runtime_budget configuration: {exc}") from exc
-
-
-def _parse_tool_permissions(data: Any) -> ToolPermissionsConfig:
-    if not isinstance(data, dict):
-        raise ValueError("tool_permissions must be a mapping")
-    try:
-        return ToolPermissionsConfig(**data)
-    except TypeError as exc:
-        raise ValueError(f"Invalid tool_permissions configuration: {exc}") from exc
+    return _parse_mapping(WorkspaceConfig, data, "workspace", backend=default_backend)
 
 
 def _parse_tools_config(data: Any) -> ToolsConfig:
     if not isinstance(data, dict):
         raise ValueError("tools must be a mapping")
-    bash = data.get("bash", {})
-    if not isinstance(bash, dict):
-        raise ValueError("tools.bash must be a mapping")
-    try:
-        policy = BashConfig(**bash)
-    except TypeError as exc:
-        raise ValueError(f"Invalid tools.bash configuration: {exc}") from exc
     return ToolsConfig(
         enabled=data.get("enabled", ["*"]), disabled=data.get("disabled", []),
-        timeout=data.get("timeout", 60), bash=policy,
+        timeout=data.get("timeout", 60), bash=_parse_mapping(BashConfig, data.get("bash", {}), "tools.bash"),
     )
 
 

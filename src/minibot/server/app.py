@@ -69,6 +69,31 @@ from .models import (
 
 
 @contextmanager
+def _request_http_errors(
+    *, not_found: str | None = None, value_error: int | None = None,
+) -> Iterator[None]:
+    try:
+        yield
+    except KeyError as exc:
+        if not_found is None:
+            raise
+        raise HTTPException(status_code=404, detail=not_found) from exc
+    except ValueError as exc:
+        if value_error is None:
+            raise
+        raise HTTPException(status_code=value_error, detail=str(exc)) from exc
+
+
+@contextmanager
+def _message_edit_http_errors() -> Iterator[None]:
+    try:
+        yield
+    except ValueError as exc:
+        detail = str(exc)
+        raise HTTPException(status_code=404 if detail == "Session not found" else 400, detail=detail) from exc
+
+
+@contextmanager
 def _memory_workspace_http_errors() -> Iterator[None]:
     try:
         yield
@@ -195,26 +220,18 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
 
     @app.post("/api/platforms", response_model=PlatformConnectionResponse)
     async def create_platform(req: PlatformConnectionCreateRequest) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return await manager.create_platform(req.model_dump(exclude_unset=True))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/platforms/{platform_id}", response_model=PlatformConnectionResponse)
     async def get_platform(platform_id: str) -> Any:
-        try:
+        with _request_http_errors(not_found="Platform not found"):
             return manager.platform_snapshot(platform_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Platform not found") from exc
 
     @app.put("/api/platforms/{platform_id}", response_model=PlatformConnectionResponse)
     async def update_platform(platform_id: str, req: PlatformConnectionUpdateRequest) -> Any:
-        try:
+        with _request_http_errors(not_found="Platform not found", value_error=400):
             return await manager.update_platform(platform_id, req.model_dump(exclude_unset=True))
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Platform not found") from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/platforms/{platform_id}")
     async def delete_platform(platform_id: str) -> dict[str, bool]:
@@ -233,10 +250,8 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
 
     @app.delete("/api/bots/{bot_id}")
     async def delete_bot(bot_id: str) -> dict[str, Any]:
-        try:
+        with _request_http_errors(value_error=400):
             ok = await manager.delete_bot(bot_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"deleted": ok}
 
     @app.get("/api/bots/{bot_id}/config", response_model=BotConfigResponse)
@@ -245,10 +260,8 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
 
     @app.put("/api/bots/{bot_id}/config")
     async def put_bot_config(bot_id: str, update: BotConfigUpdate) -> dict[str, str]:
-        try:
+        with _request_http_errors(value_error=400):
             await manager.update_bot_config(bot_id, update.model_dump(exclude_unset=True))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"status": "ok"}
 
     @app.get("/api/bots/{bot_id}/memory/workspace/config")
@@ -297,77 +310,55 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
 
     @app.post("/api/bots/{bot_id}/memory/namespaces")
     async def create_memory_namespace(bot_id: str, req: MemoryNamespaceCreateRequest) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return await manager.create_memory_namespace(bot_id, req.model_dump(exclude_unset=True))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/bots/{bot_id}/memory/nodes")
     async def create_memory_node(bot_id: str, req: MemoryNodeCreateRequest) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return manager.create_memory_node(bot_id, req.model_dump(exclude_unset=True))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.put("/api/bots/{bot_id}/memory/node")
     async def update_memory_node(bot_id: str, req: MemoryNodeUpdateRequest) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return manager.update_memory_node(bot_id, req.model_dump(exclude_unset=True))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/bots/{bot_id}/memory/node")
     async def delete_memory_node(bot_id: str, req: MemoryNodeDeleteRequest) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return manager.delete_memory_node(bot_id, uri=req.uri)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/bots/{bot_id}/memory/nodes")
     async def delete_memory_nodes(bot_id: str, req: MemoryNodeBatchDeleteRequest) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return manager.delete_memory_nodes(bot_id, uris=req.uris)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/bots/{bot_id}/memory/tree")
     async def get_memory_tree(bot_id: str) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return manager.memory_tree(bot_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/bots/{bot_id}/memory/graph")
     async def get_memory_graph(bot_id: str) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return manager.memory_graph(bot_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/bots/{bot_id}/memory/node")
     async def get_memory_node(bot_id: str, uri: str) -> Any:
-        try:
+        with _request_http_errors(not_found="Memory node not found", value_error=400):
             return manager.memory_node(bot_id, uri=uri)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Memory node not found") from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/bots/{bot_id}/memory/search")
     async def search_memory(bot_id: str, query: str, limit: int = 8) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return manager.memory_search(bot_id, query=query, limit=limit)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/bots/{bot_id}/memory/views/{view_name}")
     async def get_memory_view(bot_id: str, view_name: str) -> Any:
         if view_name not in {"boot", "index", "glossary"}:
             raise HTTPException(status_code=404, detail="Unknown memory view")
-        try:
+        with _request_http_errors(value_error=400):
             return {"uri": f"system://{view_name}", "content": manager.memory_view(bot_id, view_name)}
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/bots/{bot_id}/subagent-candidates", response_model=list[SubagentCandidateResponse])
     async def get_subagent_candidates(bot_id: str) -> Any:
@@ -379,17 +370,13 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
 
     @app.post("/api/skills", response_model=SkillInfo)
     async def create_skill(req: SkillCreateRequest) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return await manager.create_skill(req.model_dump(exclude_unset=True))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/skills/{scope}/{folder_name}", response_model=SkillDeleteResponse)
     async def delete_skill(scope: str, folder_name: str) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return await manager.delete_skill(scope=scope, folder_name=folder_name)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/mcp/servers", response_model=list[MCPServerInfo])
     async def list_mcp_servers() -> Any:
@@ -397,24 +384,18 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
 
     @app.put("/api/mcp/servers/{name}", response_model=MCPServerInfo)
     async def update_mcp_server(name: str, req: MCPServerUpdateRequest) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return await manager.update_mcp_server(name, req.model_dump(exclude_unset=True))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/mcp/servers/{name}/connect", response_model=MCPServerInfo)
     async def connect_mcp_server(name: str) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return await manager.connect_mcp_server(name)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/mcp/servers/{name}/disconnect", response_model=MCPServerInfo)
     async def disconnect_mcp_server(name: str) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return await manager.disconnect_mcp_server(name)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/models/available", response_model=list[AvailableModelResponse])
     async def list_available_models() -> Any:
@@ -426,10 +407,8 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
 
     @app.put("/api/providers/{provider_id}", response_model=ProviderResponse)
     async def update_provider(provider_id: str, req: ProviderUpdateRequest) -> Any:
-        try:
+        with _request_http_errors(not_found="Provider not found"):
             return manager.update_provider(provider_id, req.model_dump(exclude_unset=True))
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Provider not found") from exc
 
     @app.get("/api/providers/{provider_id}/models", response_model=list[ModelResponse])
     async def list_provider_models(provider_id: str) -> Any:
@@ -437,33 +416,23 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
 
     @app.post("/api/providers/{provider_id}/fetch-models", response_model=list[FetchedModelResponse])
     async def fetch_provider_models(provider_id: str) -> Any:
-        try:
+        with _request_http_errors(not_found="Provider not found", value_error=400):
             return await manager.fetch_provider_models(provider_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Provider not found") from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/providers/{provider_id}/models", response_model=list[ModelResponse])
     async def create_provider_models(provider_id: str, req: ModelCreateRequest) -> Any:
-        try:
+        with _request_http_errors(not_found="Provider not found"):
             return manager.create_models_for_provider(provider_id, req.model_dump(exclude_unset=True))
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Provider not found") from exc
 
     @app.post("/api/providers/{provider_id}/models/delete", response_model=ModelDeleteResponse)
     async def delete_provider_models(provider_id: str, req: ModelDeleteRequest) -> Any:
-        try:
+        with _request_http_errors(not_found="Provider not found"):
             return manager.delete_models_for_provider(provider_id, req.model_dump(exclude_unset=True))
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Provider not found") from exc
 
     @app.put("/api/models/{model_id}", response_model=ModelResponse)
     async def update_model(model_id: str, req: ModelUpdateRequest) -> Any:
-        try:
+        with _request_http_errors(not_found="Model not found"):
             return manager.update_model(model_id, req.model_dump(exclude_unset=True))
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Model not found") from exc
 
     @app.get("/api/sessions")
     async def list_sessions_default() -> list[dict[str, Any]]:
@@ -483,12 +452,8 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
         return {"session_id": session_id}
 
     def _session_page(bot_id: str, session_id: str, limit: int | None, before: str | None) -> dict[str, Any]:
-        try:
+        with _request_http_errors(not_found="Session not found", value_error=400):
             return manager.session_message_page(bot_id, session_id, limit=limit, before=before)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Session not found") from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/sessions/{session_id}", response_model=SessionMessagesResponse)
     async def get_session(
@@ -507,18 +472,14 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
     @app.get("/api/bots/{bot_id}/sessions/{session_id}/trace", response_model=TraceSession)
     def get_bot_session_trace(bot_id: str, session_id: str, response: Response) -> TraceSession:
         response.headers["Cache-Control"] = "no-store"
-        try:
+        with _request_http_errors(not_found="Session not found"):
             return manager.session_trace(bot_id, session_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Session not found") from exc
 
     @app.get("/api/bots/{bot_id}/sessions/{session_id}/compaction-samples", response_model=TraceCompactionSamples)
     def get_bot_session_compaction_samples(bot_id: str, session_id: str, response: Response) -> TraceCompactionSamples:
         response.headers["Cache-Control"] = "no-store"
-        try:
+        with _request_http_errors(not_found="Session not found"):
             trace = manager.session_trace(bot_id, session_id, include_unowned=False)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Session not found") from exc
         return compaction_samples(trace)
 
     @app.get("/api/bots/{bot_id}/sessions/{session_id}/runs")
@@ -562,18 +523,14 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
     async def submit_tool_approval(
         bot_id: str, session_id: str, approval_id: str, req: SubmitToolApprovalRequest,
     ) -> dict[str, str]:
-        try:
+        with _request_http_errors(value_error=409):
             manager.submit_tool_approval(bot_id, session_id, approval_id, req.approved)
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"status": "ok"}
 
     @app.get("/api/bots/{bot_id}/sessions/{session_id}/pending-question", response_model=PendingQuestionResponse | None)
     async def get_bot_pending_question(bot_id: str, session_id: str) -> Any:
-        try:
+        with _request_http_errors(value_error=400):
             return await manager.pending_question_snapshot(bot_id, session_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/bots/{bot_id}/sessions/{session_id}/answer")
     async def submit_bot_session_answer(
@@ -581,10 +538,8 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
         session_id: str,
         req: SubmitUserAnswerRequest,
     ) -> dict[str, str]:
-        try:
+        with _request_http_errors(value_error=400):
             await manager.submit_user_answer(bot_id, session_id, req.model_dump(exclude_unset=True))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"status": "ok"}
 
     @app.post("/api/bots/{bot_id}/sessions/{session_id}/answer/stream")
@@ -606,10 +561,8 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
 
     @app.delete("/api/bots/{bot_id}/sessions/{session_id}")
     async def delete_bot_session(bot_id: str, session_id: str) -> dict[str, Any]:
-        try:
+        with _request_http_errors(value_error=409):
             ok = await manager.delete_session(bot_id, session_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"deleted": ok}
 
     @app.delete(
@@ -617,30 +570,20 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
         response_model=MessageDeleteResponse,
     )
     async def delete_bot_session_message(bot_id: str, session_id: str, message_id: str) -> dict[str, Any]:
-        try:
+        with _message_edit_http_errors():
             lock = await manager.session_lock(bot_id, session_id)
             async with lock:
                 return await manager.delete_message_turn(bot_id, session_id, message_id)
-        except ValueError as exc:
-            detail = str(exc)
-            if detail == "Session not found":
-                raise HTTPException(status_code=404, detail=detail) from exc
-            raise HTTPException(status_code=400, detail=detail) from exc
 
     @app.post(
         "/api/bots/{bot_id}/sessions/{session_id}/messages/{message_id}/regenerate",
         response_model=MessageRegenerateResponse,
     )
     async def regenerate_bot_session_message(bot_id: str, session_id: str, message_id: str) -> dict[str, Any]:
-        try:
+        with _message_edit_http_errors():
             lock = await manager.session_lock(bot_id, session_id)
             async with lock:
                 return await manager.regenerate_message_turn(bot_id, session_id, message_id)
-        except ValueError as exc:
-            detail = str(exc)
-            if detail == "Session not found":
-                raise HTTPException(status_code=404, detail=detail) from exc
-            raise HTTPException(status_code=400, detail=detail) from exc
 
     @app.post("/api/bots/{bot_id}/sessions/{session_id}/messages/{message_id}/regenerate/stream")
     async def stream_regenerate_bot_session_message(
@@ -651,14 +594,9 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
         request: Request,
     ) -> StreamingResponse:
         async def prepare() -> TurnSource:
-            try:
+            with _message_edit_http_errors():
                 prompt = manager.prepare_regenerate_message_turn(bot_id, session_id, message_id)
                 return await _prepare_chat_source(bot_id, session_id, prompt, req.reasoning_effort)
-            except ValueError as exc:
-                detail = str(exc)
-                if detail == "Session not found":
-                    raise HTTPException(status_code=404, detail=detail) from exc
-                raise HTTPException(status_code=400, detail=detail) from exc
 
         lock = await manager.session_lock(bot_id, session_id)
         turn = StreamedTurn(lock, prepare)
@@ -670,10 +608,8 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
 
     @app.post("/api/bots/{bot_id}/sessions/{session_id}/cancel")
     async def cancel_bot_session(bot_id: str, session_id: str) -> dict[str, str]:
-        try:
+        with _request_http_errors(value_error=400):
             bot = await manager.get_bot(bot_id, session_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         bot.cancel()
         return {"status": "ok"}
 
@@ -686,10 +622,8 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
         session_id = req.session_id or manager.sessions_for(bot_id).create()
         lock = await manager.session_lock(bot_id, session_id)
         async with lock:
-            try:
+            with _request_http_errors(value_error=400):
                 bot = await manager.get_bot(bot_id, session_id)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
             try:
                 result = await bot.chat(
                     req.prompt,
@@ -720,10 +654,8 @@ def create_app(*, workdir: str | Path | None = None) -> FastAPI:
     @app.post("/api/bots/{bot_id}/stream")
     async def bot_stream(bot_id: str, req: ChatRequest, request: Request) -> StreamingResponse:
         session_id = req.session_id or manager.sessions_for(bot_id).create()
-        try:
+        with _request_http_errors(value_error=400):
             manager.assert_bot_chat_ready(bot_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         lock = await manager.session_lock(bot_id, session_id)
         turn = StreamedTurn(lock, partial(
             _prepare_chat_source, bot_id, session_id, req.prompt, req.reasoning_effort,

@@ -20,6 +20,7 @@ from ..config.schema import NovelMemoConnection, WorkspaceMemoryProvider
 from ..config.workspace import require_outside_workspace, validate_workspace_runtime
 from ..config.writer import update_default_config, update_mcp_server_config, upsert_env_value
 from ..core.coding_workspace import CodingWorkspace
+from ..core.model_context import compaction_threshold_tokens
 from ..core.run_store import DurableRunError, RunState, RunStore, StepState
 from ..core.tool_args import parse_tool_arguments
 from ..core.workspace import configured_workspace_identity
@@ -63,13 +64,6 @@ class AgentManager:
                 return raw_name.strip()
             return "Minibot"
         return str(raw_name or bot_id)
-
-    @staticmethod
-    def _auto_compact_threshold_tokens(max_context_tokens: int) -> int:
-        threshold = int(max_context_tokens * 0.8)
-        if threshold > 0:
-            return threshold
-        return max(max_context_tokens, 1)
 
     def __init__(self, *, workdir: Path | None = None) -> None:
         self._base_config = load_config(workdir=workdir)
@@ -255,7 +249,7 @@ class AgentManager:
             "model": cfg.llm.model,
             "chat_model_id": data.get("chat_model_id"),
             "max_context_tokens": int(cfg.llm.max_context_tokens),
-            "auto_compact_threshold_tokens": self._auto_compact_threshold_tokens(int(cfg.llm.max_context_tokens)),
+            "auto_compact_threshold_tokens": compaction_threshold_tokens(int(cfg.llm.max_context_tokens)),
             "stream_enabled": bool(cfg.llm.stream_enabled),
             "teams_enabled": bool(data.get("teams_enabled", True)),
             "api_key_masked": self._mask_api_key(cfg.llm.api_key),
